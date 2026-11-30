@@ -190,7 +190,7 @@ Calibration measures the actual inverter response with a per-array power sensor 
 
 For numeric arrays, add an **Array power sensor** in the array subentry. The calibrator uses that sensor directly and no longer infers array response from net grid power alone.
 
-Run calibration when the inverter is producing stably enough that a `30% → 20% → 30%` step is visible on the array power sensor:
+Run calibration when the inverter is producing stably enough that a `30% → 20% → 30%` step is visible on the array power sensor (at 30 % of the setpoint range the array must be able to produce that much, so not at dusk or under heavy cloud):
 
 1. Go to the controller device.
 2. Press the **Recalibrate all arrays** button.
@@ -203,7 +203,7 @@ data: {}
 
 Calibration runs one array at a time. For each numeric array it:
 1. Moves the array to a midpoint workpoint at `30%`.
-2. Waits for the array power sensor to stabilise.
+2. Waits for the array power sensor to stabilise: three new readings, reported after the step, within 5 W or 2 % of each other. A sensor that is polled slowly (every 30 s, say) makes a step take a few minutes; each step gives up after 4 minutes.
 3. Steps down to `20%` and measures the downwards response.
 4. Steps back up to `30%` and measures the upwards response.
 5. Restores the original setpoint.

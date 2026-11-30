@@ -10,7 +10,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
@@ -68,6 +68,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = ZeroGridCoordinator(hass, entry)
 
+    # Home Assistant 2026.9 links a child device to its hub by registry id
+    # (``via_device_id``); the identifier tuple (``via_device``) is deprecated
+    # and stops working in 2027.8. Older releases only know the tuple.
+    hub_link: dict[str, Any] = {"via_device": (DOMAIN, entry.entry_id)}
+    if "via_device_id" in DeviceInfo.__annotations__:
+        hub_device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id, **cast(dict[str, Any], main_device)
+        )
+        hub_link = {"via_device_id": hub_device.id}
+
+    def _child_device(name: str, model: str, identifier: str) -> DeviceInfo:
+        info: dict[str, Any] = {
+            "identifiers": {(DOMAIN, identifier)},
+            "name": name,
+            "manufacturer": "bvweerd",
+            "model": model,
+            **hub_link,
+        }
+        return cast(DeviceInfo, info)
+
     array_devices: dict[str, DeviceInfo] = {}
     battery_devices: dict[str, DeviceInfo] = {}
     load_devices: dict[str, DeviceInfo] = {}
@@ -75,30 +95,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for subentry in entry.subentries.values():
         if subentry.subentry_type == ARRAY_SUBENTRY_TYPE:
             array_name = subentry.data.get("array_name", subentry.subentry_id)
-            array_devices[subentry.subentry_id] = DeviceInfo(
-                identifiers={(DOMAIN, subentry.subentry_id)},
-                name=array_name,
-                manufacturer="bvweerd",
-                model="PV Array",
-                via_device=(DOMAIN, entry.entry_id),
+            array_devices[subentry.subentry_id] = _child_device(
+                array_name, "PV Array", subentry.subentry_id
             )
         elif subentry.subentry_type == BATTERY_SUBENTRY_TYPE:
             battery_name = subentry.data.get("name", subentry.title)
-            battery_devices[subentry.subentry_id] = DeviceInfo(
-                identifiers={(DOMAIN, subentry.subentry_id)},
-                name=battery_name,
-                manufacturer="bvweerd",
-                model="Battery",
-                via_device=(DOMAIN, entry.entry_id),
+            battery_devices[subentry.subentry_id] = _child_device(
+                battery_name, "Battery", subentry.subentry_id
             )
         elif subentry.subentry_type == LOAD_SUBENTRY_TYPE:
             load_name = subentry.data.get("load_name", subentry.title)
-            load_devices[subentry.subentry_id] = DeviceInfo(
-                identifiers={(DOMAIN, subentry.subentry_id)},
-                name=load_name,
-                manufacturer="bvweerd",
-                model="Controllable Load",
-                via_device=(DOMAIN, entry.entry_id),
+            load_devices[subentry.subentry_id] = _child_device(
+                load_name, "Controllable Load", subentry.subentry_id
             )
 
     entry.runtime_data = ZGCData(
