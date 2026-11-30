@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.zero_grid_controller import (
@@ -119,6 +120,15 @@ async def test_setup_entry_creates_subentry_devices_and_services(hass):
     assert "battery-1" in entry.runtime_data.battery_devices
     assert hass.services.has_service(DOMAIN, SERVICE_RESET_PID)
     assert hass.services.has_service(DOMAIN, SERVICE_RECALIBRATE)
+
+    # Subentry devices hang under the controller device in the registry.
+    registry = dr.async_get(hass)
+    hub = registry.async_get_device(identifiers={(DOMAIN, entry.entry_id)})
+    assert hub is not None
+    for subentry_id in ("array-1", "battery-1"):
+        child = registry.async_get_device(identifiers={(DOMAIN, subentry_id)})
+        assert child is not None
+        assert child.via_device_id == hub.id
 
     _register_services(hass)
     assert hass.services.has_service(DOMAIN, SERVICE_RESET_PID)

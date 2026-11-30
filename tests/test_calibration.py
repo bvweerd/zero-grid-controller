@@ -328,3 +328,136 @@ async def test_calibration_grid_guard_ignores_unavailable_grid():
         result = (await calibrator.run())[0]
 
     assert result.success is True
+
+
+class _PolledSensor:
+    """A power sensor whose integration polls the inverter every ``period`` s.
+
+    Between polls Home Assistant keeps showing (and timestamping) the previous
+    reading; ``power_at`` gives the true array output for the current setpoint.
+    """
+
+    def __init__(self, power_at, period_s: float) -> None:
+        self.power_at = power_at
+        self.period_s = period_s
+        self.now = 0.0
+        self.setpoint = 100.0
+        self.state = SimpleNamespace(state="0", last_reported=0.0)
+        self._poll()
+
+    def _poll(self) -> None:
+        self.state = SimpleNamespace(
+            state=str(self.power_at(self.setpoint)), last_reported=self.now
+        )
+
+    def tick(self, secs: float) -> None:
+        before = int(self.now // self.period_s)
+        self.now += secs
+        if int(self.now // self.period_s) != before:
+            self._poll()
+
+
+def _polled_calibrator(sensor: _PolledSensor, write_side_effect=None):
+    array = _make_array()
+    hass = MagicMock()
+    hass.states.get.side_effect = lambda _eid: sensor.state
+
+    async def write(_array, value):
+        if write_side_effect is not None:
+            write_side_effect(value)
+        sensor.setpoint = value
+
+    write_setpoint = AsyncMock(side_effect=write)
+    calibrator = ArrayCalibrator(
+        hass=hass,
+        arrays=[array],
+        current_setpoints={array.name: array.setpoint_max},
+        aggressiveness="normal",
+        write_setpoint=write_setpoint,
+    )
+
+    async def fake_sleep(secs):
+        sensor.tick(secs)
+
+    return calibrator, write_setpoint, fake_sleep
+
+
+async def test_calibration_waits_for_fresh_readings_from_slow_sensor():
+    """A sensor polled every 30 s must not count its old value as settled (#15).
+
+    Before the fix three unchanged polls of the pre-step reading were taken as
+    "settled", so the 30 % and 20 % steps measured almost the same power and
+    calibration failed with "Response too small".
+    """
+    sensor = _PolledSensor(lambda sp: 10.0 * sp, period_s=30)
+    calibrator, _, fake_sleep = _polled_calibrator(sensor)
+
+    with patch("asyncio.sleep", new=fake_sleep):
+        result = (await calibrator.run())[0]
+
+    assert result.success is True, result.message
+    assert result.w_per_unit == pytest.approx(10.0, abs=0.1)
+    assert result.derived_max_power_w == pytest.approx(1000.0, abs=1)
+
+
+async def test_calibration_tolerates_proportional_noise():
+    """Readings 8 W apart at 500-750 W still count as settled (2 % rule)."""
+    wobble = iter([0.0, 4.0, -4.0] * 200)
+    sensor = _PolledSensor(lambda sp: 25.0 * sp + next(wobble), period_s=10)
+    calibrator, _, fake_sleep = _polled_calibrator(sensor)
+
+    with patch("asyncio.sleep", new=fake_sleep):
+        result = (await calibrator.run())[0]
+
+    assert result.success is True, result.message
+    assert result.w_per_unit == pytest.approx(25.0, rel=0.05)
+
+
+async def test_calibration_write_failure_fails_cleanly():
+    """A setpoint the inverter rejects fails the array with a clear reason."""
+    sensor = _PolledSensor(lambda sp: 10.0 * sp, period_s=5)
+
+    def reject_steps(value):
+        if value != 100.0:
+            raise RuntimeError("No valid response received even after 10 retries")
+
+    calibrator, write_setpoint, fake_sleep = _polled_calibrator(sensor, reject_steps)
+
+    with patch("asyncio.sleep", new=fake_sleep):
+        result = (await calibrator.run())[0]
+
+    assert result.success is False
+    assert "Could not write setpoint" in result.message
+    assert "No valid response" in result.message
+    write_setpoint.assert_awaited_with(calibrator._arrays[0], 100.0)
+
+
+async def test_calibration_restore_failure_keeps_result():
+    """Failing to restore the original setpoint is logged, not raised."""
+    sensor = _PolledSensor(lambda sp: 10.0 * sp, period_s=5)
+
+    def reject_restore(value):
+        if value == 100.0:
+            raise RuntimeError("Modbus timeout")
+
+    calibrator, _, fake_sleep = _polled_calibrator(sensor, reject_restore)
+
+    with patch("asyncio.sleep", new=fake_sleep):
+        result = (await calibrator.run())[0]
+
+    assert result.success is True, result.message
+    assert result.w_per_unit == pytest.approx(10.0, abs=0.1)
+
+
+async def test_calibration_too_small_message_names_the_powers():
+    """The failure message shows what was measured, so users can see why."""
+    sensor = _PolledSensor(lambda sp: 300.0 + 0.01 * sp, period_s=5)
+    calibrator, _, fake_sleep = _polled_calibrator(sensor)
+
+    with patch("asyncio.sleep", new=fake_sleep):
+        result = (await calibrator.run())[0]
+
+    assert result.success is False
+    assert "Response too small" in result.message
+    assert "W at 30" in result.message
+    assert "W at 20" in result.message

@@ -119,9 +119,10 @@ GRID_UNAVAILABLE_TOLERANCE_CYCLES = 3
 
 # Calibration constants
 CALIB_MAX_GRID_W = 3000.0  # Abort if |grid_w| exceeds this during calibration
-CALIB_MAX_TIME_S = 90  # Maximum seconds per array
+CALIB_MAX_TIME_S = 240  # Maximum seconds per setpoint step (slow-polling sensors)
 CALIB_SETTLING_CONFIRM_COUNT = 3  # Consecutive stable samples to confirm settling
-CALIB_SETTLING_THRESHOLD_W = 5.0  # Max grid deviation to be considered settled
+CALIB_SETTLING_THRESHOLD_W = 5.0  # Max power spread (W) to be considered settled
+CALIB_SETTLING_THRESHOLD_FRACTION = 0.02  # ...or this share of the power, if larger
 CALIB_MIN_W_PER_UNIT = 0.5  # Below this → calibration failed
 CALIB_INTER_ARRAY_SLEEP_S = 15  # Pause between arrays
 CALIB_SETTLING_MIN_S = 3
