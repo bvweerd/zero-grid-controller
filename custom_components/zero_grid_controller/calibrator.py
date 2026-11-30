@@ -21,6 +21,7 @@ from .const import (
     CALIB_SETTLING_CONFIRM_COUNT,
     CALIB_SETTLING_MAX_S,
     CALIB_SETTLING_MIN_S,
+    CALIB_SETTLING_THRESHOLD_FRACTION,
     CALIB_SETTLING_THRESHOLD_W,
     CALIBRATION_CONFIDENCE_MEASURED,
     CONTROL_INTERVAL_S,
@@ -33,6 +34,10 @@ _LOGGER = logging.getLogger(__name__)
 
 class _GridLimitExceeded(Exception):
     """Grid power exceeded the calibration safety limit."""
+
+
+class _SetpointWriteFailed(Exception):
+    """The inverter did not accept a calibration setpoint."""
 
 
 @dataclass
@@ -136,21 +141,15 @@ class ArrayCalibrator:
             return self._failed(array, "Setpoint range too small for midpoint step")
 
         try:
-            await self._write_setpoint(array, setpoint_30)
-            self._current_setpoints[array.name] = setpoint_30
-            power_30_down, settle_30_down = await self._wait_for_stable_power(array)
+            power_30_down, settle_30_down = await self._step(array, setpoint_30)
             if power_30_down is None or settle_30_down is None:
                 return self._failed(array, "Power sensor did not settle at 30%")
 
-            await self._write_setpoint(array, setpoint_20)
-            self._current_setpoints[array.name] = setpoint_20
-            power_20, settle_20 = await self._wait_for_stable_power(array)
+            power_20, settle_20 = await self._step(array, setpoint_20)
             if power_20 is None or settle_20 is None:
                 return self._failed(array, "Power sensor did not settle at 20%")
 
-            await self._write_setpoint(array, setpoint_30)
-            self._current_setpoints[array.name] = setpoint_30
-            power_30_up, settle_30_up = await self._wait_for_stable_power(array)
+            power_30_up, settle_30_up = await self._step(array, setpoint_30)
             if power_30_up is None or settle_30_up is None:
                 return self._failed(
                     array, "Power sensor did not settle after returning to 30%"
@@ -160,9 +159,10 @@ class ArrayCalibrator:
                 array,
                 f"Aborted: |grid| exceeded {CALIB_MAX_GRID_W:.0f} W during calibration",
             )
+        except _SetpointWriteFailed as err:
+            return self._failed(array, f"Could not write setpoint: {err}")
         finally:
-            await self._write_setpoint(array, start_sp)
-            self._current_setpoints[array.name] = start_sp
+            await self._restore_setpoint(array, start_sp)
 
         power_30 = (power_30_down + power_30_up) / 2
         delta_power = power_30 - power_20
@@ -170,7 +170,12 @@ class ArrayCalibrator:
         w_per_unit = delta_power / delta_units
 
         if w_per_unit < CALIB_MIN_W_PER_UNIT:
-            return self._failed(array, f"Response too small: {w_per_unit:.2f} W/unit")
+            return self._failed(
+                array,
+                f"Response too small: {w_per_unit:.2f} W/unit "
+                f"({power_30:.0f} W at {setpoint_30:g}, "
+                f"{power_20:.0f} W at {setpoint_20:g})",
+            )
 
         derived_max_power_w = w_per_unit * span
         if not self._is_plausible_max_power(derived_max_power_w, power_30, power_20):
@@ -201,11 +206,45 @@ class ArrayCalibrator:
             settling_up_s=int(settle_30_up * 1.5),
         )
 
-    async def _wait_for_stable_power(
-        self, array: ArrayConfig
+    async def _step(
+        self, array: ArrayConfig, setpoint: float
     ) -> tuple[float | None, float | None]:
+        """Write one calibration setpoint and wait for the power to settle."""
+        stamp_before = self._report_stamp(array.power_sensor_entity)
+        try:
+            await self._write_setpoint(array, setpoint)
+        except Exception as err:
+            raise _SetpointWriteFailed(str(err) or type(err).__name__) from err
+        self._current_setpoints[array.name] = setpoint
+        return await self._wait_for_stable_power(array, stamp_before)
+
+    async def _restore_setpoint(self, array: ArrayConfig, setpoint: float) -> None:
+        """Put the array back where it was; a failed write must not mask the result."""
+        try:
+            await self._write_setpoint(array, setpoint)
+        except Exception:
+            _LOGGER.exception(
+                "Could not restore setpoint %s for %s after calibration",
+                setpoint,
+                array.name,
+            )
+            return
+        self._current_setpoints[array.name] = setpoint
+
+    async def _wait_for_stable_power(
+        self, array: ArrayConfig, stamp_before: object = None
+    ) -> tuple[float | None, float | None]:
+        """Return (mean power, seconds) once fresh readings agree, else (None, None).
+
+        Only readings the sensor reported after the setpoint was written count.
+        Many inverter integrations poll every 10-60 s: the value they show for
+        a while after the step is the old one, and taking three unchanged polls
+        of it as "settled" measured no response at all (issue #15). Sensors
+        without report timestamps fall back to counting every poll.
+        """
         elapsed = 0.0
         window: list[float] = []
+        last_stamp = stamp_before
         while elapsed < CALIB_MAX_TIME_S:
             await asyncio.sleep(CONTROL_INTERVAL_S)
             elapsed += CONTROL_INTERVAL_S
@@ -219,17 +258,38 @@ class ArrayCalibrator:
             if power is None:
                 return None, None
 
+            stamp = self._report_stamp(array.power_sensor_entity)
+            if stamp is not None:
+                if stamp == last_stamp:
+                    continue  # no new reading since the last sample
+                last_stamp = stamp
+
             window.append(power)
             if len(window) > CALIB_SETTLING_CONFIRM_COUNT:
                 window.pop(0)
 
-            if (
-                len(window) == CALIB_SETTLING_CONFIRM_COUNT
-                and (max(window) - min(window)) < CALIB_SETTLING_THRESHOLD_W
-            ):
-                return sum(window) / len(window), elapsed
+            if len(window) == CALIB_SETTLING_CONFIRM_COUNT:
+                mean = sum(window) / len(window)
+                threshold = max(
+                    CALIB_SETTLING_THRESHOLD_W,
+                    CALIB_SETTLING_THRESHOLD_FRACTION * abs(mean),
+                )
+                if max(window) - min(window) < threshold:
+                    return mean, elapsed
 
         return None, None
+
+    def _report_stamp(self, entity_id: str | None) -> object:
+        """When the sensor last reported a value (changed or not), if known."""
+        if not entity_id:
+            return None
+        state = self._hass.states.get(entity_id)
+        if state is None:
+            return None
+        stamp = getattr(state, "last_reported", None)
+        if stamp is None:
+            stamp = getattr(state, "last_updated", None)
+        return stamp
 
     def _read_power_sensor(self, entity_id: str | None) -> float | None:
         if not entity_id:
