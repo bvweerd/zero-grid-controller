@@ -10,7 +10,6 @@ from .array import ArrayConfig
 from .battery import BatteryConfig
 from .const import (
     BATTERY_PENDING_S,
-    BATTERY_WRITE_THRESHOLD_W,
     CONTROL_DT_MAX,
     CONTROL_DT_MIN,
     STATUS_ACTIVE,
@@ -135,55 +134,23 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
         # 3. Calibration guard — suspend normal control while calibrator owns actuators
         if calibrating:
             self._pid.freeze_integrator()
-            return ControlCycleResult(
-                grid_raw_w=grid_raw,
-                grid_filtered_w=filtered,
-                pid_output_w=0.0,
-                status=STATUS_DISABLED,
-                setpoints=dict(self._current_setpoints),
-                battery_setpoints=dict(self._current_battery_setpoints),
-                load_setpoints=dict(self._current_load_setpoints),
-            )
+            return self._result(grid_raw, filtered, STATUS_DISABLED)
 
         # 4. Enable check
         if not enabled:
             self._pid.reset()
             await self.enter_safe_state(arrays, batteries, loads)
-            return ControlCycleResult(
-                grid_raw_w=grid_raw,
-                grid_filtered_w=filtered,
-                pid_output_w=0.0,
-                status=STATUS_DISABLED,
-                setpoints=dict(self._current_setpoints),
-                battery_setpoints=dict(self._current_battery_setpoints),
-                load_setpoints=dict(self._current_load_setpoints),
-            )
+            return self._result(grid_raw, filtered, STATUS_DISABLED)
 
         # 4b. Maximize modes — static actuator positions, no PID
         if self._mode == ControllerMode.MAXIMIZE_EXPORT:
             self._pid.reset()
-            await self._set_maximize_export(arrays, loads, batteries)
-            return ControlCycleResult(
-                grid_raw_w=grid_raw,
-                grid_filtered_w=filtered,
-                pid_output_w=0.0,
-                status=ControllerStatus.MAXIMIZING_EXPORT,
-                setpoints=dict(self._current_setpoints),
-                load_setpoints=dict(self._current_load_setpoints),
-                battery_setpoints=dict(self._current_battery_setpoints),
-            )
+            await self._maximize(arrays, loads, batteries, export=True)
+            return self._result(grid_raw, filtered, ControllerStatus.MAXIMIZING_EXPORT)
         if self._mode == ControllerMode.MAXIMIZE_IMPORT:
             self._pid.reset()
-            await self._set_maximize_import(arrays, loads, batteries)
-            return ControlCycleResult(
-                grid_raw_w=grid_raw,
-                grid_filtered_w=filtered,
-                pid_output_w=0.0,
-                status=ControllerStatus.MAXIMIZING_IMPORT,
-                setpoints=dict(self._current_setpoints),
-                load_setpoints=dict(self._current_load_setpoints),
-                battery_setpoints=dict(self._current_battery_setpoints),
-            )
+            await self._maximize(arrays, loads, batteries, export=False)
+            return self._result(grid_raw, filtered, ControllerStatus.MAXIMIZING_IMPORT)
 
         await self._reassert_setpoints(arrays, batteries, now)
         self._refine_estimated_gain(arrays, now)
@@ -194,30 +161,9 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
         # A scheduled battery whose optimizer sensor is unavailable falls back
         # to the reactive layer (SoC-aware, incremental) instead of silently
         # degrading to correction-only control.
-        scheduled_batteries: list[BatteryConfig] = []
-        reactive_batteries: list[BatteryConfig] = []
-        schedule_values: dict[str, float] = {}
-        for battery in batteries:
-            if not battery.schedule_sensor_entity:
-                reactive_batteries.append(battery)
-                continue
-            schedule_w = self.read_power_w(battery.schedule_sensor_entity)
-            if schedule_w is None:
-                if battery.name not in self._schedule_unavailable:
-                    self._schedule_unavailable.add(battery.name)
-                    _LOGGER.warning(
-                        "Schedule sensor %s for battery %s is unavailable — "
-                        "falling back to reactive control",
-                        battery.schedule_sensor_entity,
-                        battery.name,
-                    )
-                reactive_batteries.append(battery)
-                continue
-            if battery.name in self._schedule_unavailable:
-                self._schedule_unavailable.discard(battery.name)
-                _LOGGER.info("Schedule sensor for battery %s recovered", battery.name)
-            schedule_values[battery.name] = schedule_w
-            scheduled_batteries.append(battery)
+        reactive_batteries, scheduled_batteries, schedule_values = (
+            self._split_by_schedule(batteries)
+        )
         battery_state = self._read_battery_states(reactive_batteries)
         recovery_w = self._pv_recovery_w(arrays, battery_state, filtered, now)
 
@@ -229,24 +175,15 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
             and not self._schedule_moved(scheduled_batteries, schedule_values)
         ):
             self._pid.freeze_integrator()
-            return ControlCycleResult(
-                grid_raw_w=grid_raw,
-                grid_filtered_w=filtered,
-                pid_output_w=0.0,
-                status=STATUS_DEADBAND,
-                setpoints=dict(self._current_setpoints),
-                battery_setpoints=dict(self._current_battery_setpoints),
-                load_setpoints=dict(self._current_load_setpoints),
-            )
+            return self._result(grid_raw, filtered, STATUS_DEADBAND)
 
         # 5b. Mode check — on the "allowed" side only a safe subset of the
         # actuators participates.  Opening our own PV on import is always
         # free energy and routing surplus into loads on export is always
         # useful; what the one-sided modes skip is fighting the allowed
         # direction (reducing loads in zero_export, curtailing PV in
-        # zero_import).  Previously the whole PID was skipped, which left
-        # PV curtailed forever in zero_export once a single export event
-        # had occurred (nothing ever reopened it while importing).
+        # zero_import).  Skipping the whole PID would leave PV curtailed
+        # forever in zero_export after a single export event.
         allow_arrays = True
         allow_loads = True
         cycle_status: ControllerStatus = STATUS_ACTIVE
@@ -265,53 +202,9 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
 
         # 6. Scheduled batteries follow an external optimizer
         # (e.g. battery_controller) with a real-time grid correction on top.
-        scheduled_pending_w = 0.0
-        if scheduled_batteries:
-            total_scheduled_cap = sum(b.max_charge_w for b in scheduled_batteries)
-            for battery in scheduled_batteries:
-                schedule_w = schedule_values[battery.name]
-                # Proportional reactive correction: adjusts schedule up/down based on
-                # the current grid error.  filtered > 0 → importing → push toward
-                # discharge (positive correction); filtered < 0 → exporting → push
-                # toward charge (negative correction).
-                correction = (
-                    filtered * (battery.max_charge_w / total_scheduled_cap)
-                    if total_scheduled_cap > 0
-                    else 0.0
-                )
-                # SoC limits also bound the corrected target: no charging at
-                # or above max_soc, no discharging at or below min_soc.
-                charge_cap, discharge_cap = self._battery_caps(battery)
-                target = clamp(schedule_w + correction, -charge_cap, discharge_cap)
-
-                actual = self.read_power_w(battery.sensor_entity)
-                if actual is None:
-                    actual = self._current_battery_setpoints.get(battery.name, 0.0)
-
-                previous = self._current_battery_setpoints.get(battery.name)
-                if (
-                    previous is None
-                    or abs(target - previous) >= BATTERY_WRITE_THRESHOLD_W
-                ):
-                    try:
-                        await self._actuators.write_numeric_entity(
-                            battery.setpoint_entity, target
-                        )
-                    except Exception:
-                        _LOGGER.exception(
-                            "Failed to write schedule setpoint for %s", battery.name
-                        )
-                        continue
-                    self._current_battery_setpoints[battery.name] = target
-                    self._battery_pending_until[battery.name] = now + BATTERY_PENDING_S
-
-                # Feed the commanded-but-not-yet-measured battery response
-                # forward so the PID does not correct the same grid error a
-                # second time (which oscillates: combined loop gain ≈ 2).
-                if now < self._battery_pending_until.get(battery.name, 0.0):
-                    scheduled_pending_w += (
-                        self._current_battery_setpoints.get(battery.name, 0.0) - actual
-                    )
+        scheduled_pending_w = await self._command_scheduled_batteries(
+            filtered, now, scheduled_batteries, schedule_values
+        )
 
         # 6b. Reactive battery layer: incremental command, returns the grid
         # residual with the still-pending battery response fed forward so
@@ -329,12 +222,59 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
         # 7a. PID on residual
         # Negate: positive output when importing (open PV / reduce load)
         pid_output = self._pid.compute(-residual, dt)
+        pid_output = self._correct_windup(pid_output, residual, filtered)
 
-        # Back-calculation anti-windup (sign contradiction):
-        # When the integral has wound up so far that it opposes the residual
-        # the PID acts on, immediately reset it and use the P-only output for
-        # this cycle.  Threshold of 3×deadband avoids triggering on normal
-        # near-zero oscillation.
+        # 7b. Numeric correction
+        remaining, load_absorbed_w, array_absorbed_w = await self._distribute(
+            pid_output, now, arrays_active, loads_active
+        )
+
+        # Saturation anti-windup: freeze integrator when actuators cannot
+        # absorb the requested correction (settling timers or at physical
+        # limits).  Prevents further wind-up while the system is saturated.
+        # Unwinding stays possible: an integral that opposes the error can
+        # shrink the output below one setpoint unit, and freezing it there
+        # would leave the grid error standing for good.
+        if abs(pid_output) > 1.0 and abs(remaining) >= 0.95 * abs(pid_output):
+            self._pid.freeze_integrator(allow_unwind=True)
+
+        # 7c. Switch loads: feedforward of numeric load AND array changes
+        # so switch decisions do not double-take corrections made this cycle
+        residual = await self._apply_load_switch_hysteresis(
+            residual + load_absorbed_w - array_absorbed_w, now, loads_active
+        )
+
+        # 7d. Switch arrays: hysteresis on updated residual
+        residual = await self._apply_switch_hysteresis(residual, now, arrays_active)
+
+        return self._result(grid_raw, filtered, cycle_status, pid_output)
+
+    def _result(
+        self,
+        grid_raw: float,
+        filtered: float,
+        status: ControllerStatus,
+        pid_output: float = 0.0,
+    ) -> ControlCycleResult:
+        """Return the outcome of this cycle with a copy of all setpoints."""
+        return ControlCycleResult(
+            grid_raw_w=grid_raw,
+            grid_filtered_w=filtered,
+            pid_output_w=pid_output,
+            status=status,
+            setpoints=dict(self._current_setpoints),
+            battery_setpoints=dict(self._current_battery_setpoints),
+            load_setpoints=dict(self._current_load_setpoints),
+        )
+
+    def _correct_windup(
+        self, pid_output: float, residual: float, filtered: float
+    ) -> float:
+        """Drop an integral that drives the output against the residual.
+
+        Returns the P-only output in that case. The threshold of 3x the
+        deadband avoids triggering on normal oscillation around zero.
+        """
         if abs(pid_output) > 3 * self._deadband_w:
             wrong_direction = (pid_output < 0 and residual > self._deadband_w) or (
                 pid_output > 0 and residual < -self._deadband_w
@@ -351,58 +291,89 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
                 )
                 self._pid.set_integral(0.0)
                 pid_output = p_only
+        return pid_output
 
-        # 7b. Numeric correction; absorption is derived from the
-        # distribution return values so a load initialised from its
-        # entity state mid-cycle does not produce a phantom feedforward.
+    async def _distribute(
+        self,
+        pid_output: float,
+        now: float,
+        arrays: list[ArrayConfig],
+        loads: list[LoadConfig],
+    ) -> tuple[float, float, float]:
+        """Divide the PID output over the numeric loads and arrays.
+
+        Returns (not absorbed, absorbed by loads, absorbed by arrays) in W.
+        The absorbed power follows from what the layers return, so a load
+        initialised from its entity mid-cycle causes no phantom feedforward.
+        """
         if pid_output < 0:
             # Exporting surplus → increase loads, then curtail arrays
             after_loads = await self._distribute_to_numeric_loads(
-                pid_output, now, loads_active
+                pid_output, now, loads
             )
             load_absorbed_w = after_loads - pid_output
             final_remaining = await self._distribute_to_numeric_arrays(
-                after_loads, now, arrays_active
+                after_loads, now, arrays
             )
             array_absorbed_w = after_loads - final_remaining
         else:
             # Importing deficit → open arrays, then reduce loads
             after_arrays = await self._distribute_to_numeric_arrays(
-                pid_output, now, arrays_active
+                pid_output, now, arrays
             )
             array_absorbed_w = pid_output - after_arrays
             final_remaining = await self._distribute_to_numeric_loads(
-                after_arrays, now, loads_active
+                after_arrays, now, loads
             )
             load_absorbed_w = final_remaining - after_arrays
+        return final_remaining, load_absorbed_w, array_absorbed_w
 
-        # Saturation anti-windup: freeze integrator when actuators cannot
-        # absorb the requested correction (settling timers or at physical
-        # limits).  Prevents further wind-up while the system is saturated.
-        # Unwinding stays possible: an integral that opposes the error can
-        # shrink the output below one setpoint unit, and freezing it there
-        # would leave the grid error standing for good.
-        if abs(pid_output) > 1.0 and abs(final_remaining) >= 0.95 * abs(pid_output):
-            self._pid.freeze_integrator(allow_unwind=True)
+    async def _maximize(
+        self,
+        arrays: list[ArrayConfig],
+        loads: list[LoadConfig],
+        batteries: list[BatteryConfig],
+        *,
+        export: bool,
+    ) -> None:
+        """Drive everything to maximum export, or to maximum import.
 
-        # 7c. Switch loads: feedforward of numeric load AND array changes
-        # so switch decisions do not double-take corrections made this cycle
-        residual = await self._apply_load_switch_hysteresis(
-            residual + load_absorbed_w - array_absorbed_w, now, loads_active
-        )
-
-        # 7d. Switch arrays: hysteresis on updated residual
-        residual = await self._apply_switch_hysteresis(residual, now, arrays_active)
-
-        return ControlCycleResult(
-            grid_raw_w=grid_raw,
-            grid_filtered_w=filtered,
-            pid_output_w=pid_output,
-            status=cycle_status,
-            setpoints=dict(self._current_setpoints),
-            battery_setpoints=dict(self._current_battery_setpoints),
-            load_setpoints=dict(self._current_load_setpoints),
-        )
+        Export: arrays to max, loads off, batteries discharge. Import is the
+        reverse. SoC limits are respected: a battery at its limit is set to 0.
+        Nothing is written when the entity already matches the target.
+        """
+        mode = "maximize_export" if export else "maximize_import"
+        for array in arrays:
+            new_sp = array.setpoint_max if export else array.setpoint_min
+            try:
+                await self._actuators.ensure_setpoint(array, new_sp)
+            except Exception:
+                _LOGGER.exception("Failed to set array %s for %s", array.name, mode)
+                continue
+            self._current_setpoints[array.name] = new_sp
+        for load in loads:
+            try:
+                if load.is_switch:
+                    await self._actuators.ensure_switch(
+                        load.setpoint_entity, not export
+                    )
+                    level = 0.0 if export else 1.0
+                else:
+                    level = load.setpoint_min if export else load.setpoint_max
+                    await self._actuators.ensure_numeric(load.setpoint_entity, level)
+            except Exception:
+                _LOGGER.exception("Failed to set load %s for %s", load.name, mode)
+                continue
+            self._current_load_setpoints[load.name] = level
+        for battery in batteries:
+            charge_cap, discharge_cap = self._battery_caps(battery)
+            target = discharge_cap if export else -charge_cap
+            try:
+                await self._actuators.ensure_numeric(battery.setpoint_entity, target)
+            except Exception:
+                _LOGGER.exception("Failed to set battery %s for %s", battery.name, mode)
+                continue
+            self._current_battery_setpoints[battery.name] = target
 
     async def _reassert_setpoints(
         self, arrays: list[ArrayConfig], batteries: list[BatteryConfig], now: float
@@ -478,99 +449,3 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
             reported,
             commanded,
         )
-
-    async def _set_maximize_export(
-        self,
-        arrays: list[ArrayConfig],
-        loads: list[LoadConfig],
-        batteries: list[BatteryConfig],
-    ) -> None:
-        """Maximize export: arrays → max, loads → off, batteries → discharge max.
-
-        SoC limits are respected: a battery at or below min_soc is set to 0
-        instead of full discharge.  Writes are skipped when the entity already
-        matches the target.
-        """
-        for array in arrays:
-            new_sp = array.setpoint_max
-            try:
-                await self._actuators.ensure_setpoint(array, new_sp)
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to set array %s to max for maximize_export", array.name
-                )
-                continue
-            self._current_setpoints[array.name] = new_sp
-        for load in loads:
-            try:
-                if load.is_switch:
-                    await self._actuators.ensure_switch(load.setpoint_entity, False)
-                    self._current_load_setpoints[load.name] = 0.0
-                else:
-                    await self._actuators.ensure_numeric(
-                        load.setpoint_entity, load.setpoint_min
-                    )
-                    self._current_load_setpoints[load.name] = load.setpoint_min
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to set load %s to min for maximize_export", load.name
-                )
-        for battery in batteries:
-            target = self._battery_caps(battery)[1]
-            try:
-                await self._actuators.ensure_numeric(battery.setpoint_entity, target)
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to set battery %s to discharge for maximize_export",
-                    battery.name,
-                )
-                continue
-            self._current_battery_setpoints[battery.name] = target
-
-    async def _set_maximize_import(
-        self,
-        arrays: list[ArrayConfig],
-        loads: list[LoadConfig],
-        batteries: list[BatteryConfig],
-    ) -> None:
-        """Maximize import: arrays → off, loads → max, batteries → charge max.
-
-        SoC limits are respected: a battery at or above max_soc is set to 0
-        instead of full charge.  Writes are skipped when the entity already
-        matches the target.
-        """
-        for array in arrays:
-            new_sp = array.setpoint_min
-            try:
-                await self._actuators.ensure_setpoint(array, new_sp)
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to set array %s to min for maximize_import", array.name
-                )
-                continue
-            self._current_setpoints[array.name] = new_sp
-        for load in loads:
-            try:
-                if load.is_switch:
-                    await self._actuators.ensure_switch(load.setpoint_entity, True)
-                    self._current_load_setpoints[load.name] = 1.0
-                else:
-                    await self._actuators.ensure_numeric(
-                        load.setpoint_entity, load.setpoint_max
-                    )
-                    self._current_load_setpoints[load.name] = load.setpoint_max
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to set load %s to max for maximize_import", load.name
-                )
-        for battery in batteries:
-            target = -self._battery_caps(battery)[0]
-            try:
-                await self._actuators.ensure_numeric(battery.setpoint_entity, target)
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to set battery %s to charge for maximize_import",
-                    battery.name,
-                )
-                continue
-            self._current_battery_setpoints[battery.name] = target

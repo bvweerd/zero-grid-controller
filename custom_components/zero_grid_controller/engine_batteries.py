@@ -269,3 +269,89 @@ class BatteryLayer(EngineState):
             if now < self._battery_pending_until.get(battery.name, 0.0)
         )
         return filtered - pending_w
+
+    def _split_by_schedule(
+        self, batteries: list[BatteryConfig]
+    ) -> tuple[list[BatteryConfig], list[BatteryConfig], dict[str, float]]:
+        """Return (reactive, scheduled, schedule in W by name)."""
+        scheduled_batteries: list[BatteryConfig] = []
+        reactive_batteries: list[BatteryConfig] = []
+        schedule_values: dict[str, float] = {}
+        for battery in batteries:
+            if not battery.schedule_sensor_entity:
+                reactive_batteries.append(battery)
+                continue
+            schedule_w = self.read_power_w(battery.schedule_sensor_entity)
+            if schedule_w is None:
+                if battery.name not in self._schedule_unavailable:
+                    self._schedule_unavailable.add(battery.name)
+                    _LOGGER.warning(
+                        "Schedule sensor %s for battery %s is unavailable — "
+                        "falling back to reactive control",
+                        battery.schedule_sensor_entity,
+                        battery.name,
+                    )
+                reactive_batteries.append(battery)
+                continue
+            if battery.name in self._schedule_unavailable:
+                self._schedule_unavailable.discard(battery.name)
+                _LOGGER.info("Schedule sensor for battery %s recovered", battery.name)
+            schedule_values[battery.name] = schedule_w
+            scheduled_batteries.append(battery)
+        return reactive_batteries, scheduled_batteries, schedule_values
+
+    async def _command_scheduled_batteries(
+        self,
+        filtered: float,
+        now: float,
+        batteries: list[BatteryConfig],
+        schedule_values: dict[str, float],
+    ) -> float:
+        """Follow the schedule, corrected for the current grid error.
+
+        Returns the commanded power that is not measured yet, in W.
+        """
+        scheduled_pending_w = 0.0
+        total_scheduled_cap = sum(b.max_charge_w for b in batteries)
+        for battery in batteries:
+            schedule_w = schedule_values[battery.name]
+            # Proportional reactive correction: adjusts schedule up/down based on
+            # the current grid error.  filtered > 0 → importing → push toward
+            # discharge (positive correction); filtered < 0 → exporting → push
+            # toward charge (negative correction).
+            correction = (
+                filtered * (battery.max_charge_w / total_scheduled_cap)
+                if total_scheduled_cap > 0
+                else 0.0
+            )
+            # SoC limits also bound the corrected target: no charging at
+            # or above max_soc, no discharging at or below min_soc.
+            charge_cap, discharge_cap = self._battery_caps(battery)
+            target = clamp(schedule_w + correction, -charge_cap, discharge_cap)
+
+            actual = self.read_power_w(battery.sensor_entity)
+            if actual is None:
+                actual = self._current_battery_setpoints.get(battery.name, 0.0)
+
+            previous = self._current_battery_setpoints.get(battery.name)
+            if previous is None or abs(target - previous) >= BATTERY_WRITE_THRESHOLD_W:
+                try:
+                    await self._actuators.write_numeric_entity(
+                        battery.setpoint_entity, target
+                    )
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to write schedule setpoint for %s", battery.name
+                    )
+                    continue
+                self._current_battery_setpoints[battery.name] = target
+                self._battery_pending_until[battery.name] = now + BATTERY_PENDING_S
+
+            # Feed the commanded-but-not-yet-measured battery response
+            # forward so the PID does not correct the same grid error a
+            # second time (which oscillates: combined loop gain ≈ 2).
+            if now < self._battery_pending_until.get(battery.name, 0.0):
+                scheduled_pending_w += (
+                    self._current_battery_setpoints.get(battery.name, 0.0) - actual
+                )
+        return scheduled_pending_w
