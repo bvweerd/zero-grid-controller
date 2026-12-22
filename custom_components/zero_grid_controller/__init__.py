@@ -10,7 +10,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
@@ -85,13 +85,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     name = entry.data.get(CONF_NAME, entry.title)
     version = _MANIFEST.get("version", "unknown")
 
-    main_device = DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name=name,
-        manufacturer="bvweerd",
-        model="Zero Grid Controller",
-        sw_version=version,
-    )
+    main_device: dict[str, Any] = {
+        "identifiers": {(DOMAIN, entry.entry_id)},
+        "name": name,
+        "manufacturer": "bvweerd",
+        "model": "Zero Grid Controller",
+        "sw_version": version,
+    }
 
     coordinator = ZeroGridCoordinator(hass, entry)
 
@@ -101,7 +101,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hub_link: dict[str, Any] = {"via_device": (DOMAIN, entry.entry_id)}
     if "via_device_id" in DeviceInfo.__annotations__:
         hub_device = dr.async_get(hass).async_get_or_create(
-            config_entry_id=entry.entry_id, **cast(dict[str, Any], main_device)
+            config_entry_id=entry.entry_id, **main_device
         )
         hub_link = {"via_device_id": hub_device.id}
 
@@ -113,7 +113,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "model": model,
             **hub_link,
         }
-        return cast(DeviceInfo, info)
+        return DeviceInfo(**info)
 
     array_devices: dict[str, DeviceInfo] = {}
     battery_devices: dict[str, DeviceInfo] = {}
@@ -138,7 +138,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     entry.runtime_data = ZGCData(
         coordinator=coordinator,
-        device=main_device,
+        device=DeviceInfo(**main_device),
         array_devices=array_devices,
         battery_devices=battery_devices,
         load_devices=load_devices,
