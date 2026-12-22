@@ -1,4 +1,4 @@
-pytest
-pytest-asyncio
+# Test dependencies. The plugin pins the matching Home Assistant release.
+# Install a second time with Home Assistant's own constraints, see CLAUDE.md.
 pytest-cov
-pytest-homeassistant-custom-component
+pytest-homeassistant-custom-component==0.13.375

@@ -2,5 +2,6 @@
   "name": "Zero Grid Controller",
   "content_in_root": false,
   "zip_release": true,
+  "homeassistant": "2025.4.0",
   "filename": "zero-grid-controller.zip"
 }

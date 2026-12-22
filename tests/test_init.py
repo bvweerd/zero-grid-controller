@@ -123,12 +123,14 @@ async def test_setup_entry_creates_subentry_devices_and_services(hass):
 
     # Subentry devices hang under the controller device in the registry.
     registry = dr.async_get(hass)
-    hub = registry.async_get_device(identifiers={(DOMAIN, entry.entry_id)})
-    assert hub is not None
+    devices = {
+        identifier: device
+        for device in dr.async_entries_for_config_entry(registry, entry.entry_id)
+        for _, identifier in device.identifiers
+    }
+    hub = devices[entry.entry_id]
     for subentry_id in ("array-1", "battery-1"):
-        child = registry.async_get_device(identifiers={(DOMAIN, subentry_id)})
-        assert child is not None
-        assert child.via_device_id == hub.id
+        assert devices[subentry_id].via_device_id == hub.id
 
     _register_services(hass)
     assert hass.services.has_service(DOMAIN, SERVICE_RESET_PID)
