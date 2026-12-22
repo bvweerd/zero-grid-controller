@@ -210,8 +210,10 @@ async def test_curtailing_starts_at_the_actual_output(hass, freezer):
     """With 1 kW of sun a 5 kW limit has to come down to 500 W at once."""
     plant = Plant(hass, freezer, sun_w=1000.0)
     coordinator = _coordinator(hass, arrays=[_array()])
-    await plant.run(coordinator, 60)
-    assert max(map(abs, plant.trace[-3:])) <= 50
+    await plant.run(coordinator, 5)
+    assert plant.limit == 10.0
+    await plant.run(coordinator, 115)
+    assert max(map(abs, plant.trace[-6:])) <= 50
 
 
 async def test_estimated_gain_follows_the_measured_output(hass, freezer):
