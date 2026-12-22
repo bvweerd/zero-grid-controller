@@ -38,7 +38,7 @@
       tips.push({
         level: 'warn',
         title: 'Controller is disabled',
-        body: 'The enable entity is off or unavailable. Set it to on or remove it from the configuration.',
+        body: 'The "Controller enabled" switch is off, or the grid meter is unavailable or stopped reporting.',
       });
     }
 
@@ -92,13 +92,30 @@
     return tips;
   }
 
-  function createBadgeClass(level) {
-    return ({
-      ok: 'badge-ok',
-      info: 'badge-info',
-      warn: 'badge-warn',
-      err: 'badge-err',
-    })[level] || 'badge-info';
+  const DASH = '—';
+
+  // Everything shown comes from a file somebody else may have made, so it is
+  // only ever set as text, never as HTML.
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== null) node.textContent = text ?? DASH;
+    return node;
+  }
+
+  function tableRow(cells) {
+    const row = element('tr', null);
+    cells.forEach((cell) => {
+      const isNode = cell !== null && typeof cell === 'object';
+      const td = element('td', isNode ? null : cell ?? DASH);
+      if (isNode) td.append(cell);
+      row.append(td);
+    });
+    return row;
+  }
+
+  function fill(id, nodes) {
+    document.getElementById(id).replaceChildren(...nodes);
   }
 
   function renderUI(data) {
@@ -117,98 +134,70 @@
     document.getElementById('summary-pid').textContent =
       summary.pidOutputW == null ? '—' : `${summary.pidOutputW.toFixed(1)} W`;
     document.getElementById('summary-arrays').textContent = String(summary.arrayCount);
-    const loadsEl = document.getElementById('summary-loads');
-    if (loadsEl) loadsEl.textContent = String(summary.loadCount);
+    document.getElementById('summary-loads').textContent = String(summary.loadCount);
 
-    const tipsContainer = document.getElementById('tips');
-    tipsContainer.innerHTML = '';
-    tips.forEach((tip) => {
-      const item = document.createElement('div');
-      item.className = `tip tip-${tip.level}`;
-      item.innerHTML = `<strong>${tip.title}</strong><div>${tip.body}</div>`;
-      tipsContainer.appendChild(item);
-    });
+    const watts = (value) => (value == null ? DASH : `${value} W`);
 
-    const pidEl = document.getElementById('pid-list');
+    fill('tips', tips.map((tip) => {
+      const item = element('div', null, `tip tip-${tip.level}`);
+      item.append(element('strong', tip.title), element('div', tip.body));
+      return item;
+    }));
+
     const pid = data.pid || {};
+    const basis = pid.basis || {};
     const config = data.config || {};
-    pidEl.innerHTML = '';
-    [
-      ['Kp', pid.kp ?? '—'],
-      ['Ki', pid.ki ?? '—'],
-      ['Kd', pid.kd ?? '—'],
-      ['Integral', pid.integral ?? '—'],
-      ['PID basis gain', pid.basis && pid.basis.total_w_per_unit != null ? `${pid.basis.total_w_per_unit} W/unit` : '—'],
-      ['PID basis arrays', pid.basis && Array.isArray(pid.basis.included_arrays) && pid.basis.included_arrays.length ? pid.basis.included_arrays.join(', ') : '—'],
-      ['Deadband', config.deadband_w != null ? `${config.deadband_w} W` : '—'],
-      ['EWM alpha', config.ewm_alpha ?? '—'],
-      ['Aggressiveness', config.aggressiveness ?? '—'],
-      ['Enable entity', config.enable_entity || 'none'],
-    ].forEach(([label, value]) => {
-      const row = document.createElement('div');
-      row.className = 'kv-row';
-      row.innerHTML = `<span class="kv-label">${label}</span><span class="kv-value">${value}</span>`;
-      pidEl.appendChild(row);
-    });
+    fill('pid-list', [
+      ['Kp', pid.kp],
+      ['Ki', pid.ki],
+      ['Kd', pid.kd],
+      ['Integral', pid.integral],
+      ['PID basis gain', basis.total_w_per_unit == null ? null : `${basis.total_w_per_unit} W/unit`],
+      ['PID basis arrays', toArray(basis.included_arrays).join(', ') || null],
+      ['Deadband', watts(config.deadband_w)],
+      ['EWM alpha', config.ewm_alpha],
+      ['Aggressiveness', config.aggressiveness],
+      ['Control mode', config.control_mode],
+      ['Failsafe', config.failsafe_mode],
+    ].map(([label, value]) => {
+      const row = element('div', null, 'kv-row');
+      row.append(element('span', label, 'kv-label'), element('span', value, 'kv-value'));
+      return row;
+    }));
 
-    const arraysTable = document.getElementById('arrays-table');
-    arraysTable.innerHTML = '';
-    toArray(data.arrays).forEach((a) => {
-      const sp = (data.setpoints || {})[a.name];
-      const row = document.createElement('tr');
-      row.innerHTML = `
-        <td>${a.name}</td>
-        <td>${a.output_type}</td>
-        <td>${sp == null ? '—' : sp}</td>
-        <td>${a.setpoint_min} – ${a.setpoint_max}</td>
-        <td>${a.power_sensor_entity || '—'}</td>
-        <td>${a.w_per_unit}</td>
-        <td>${a.derived_max_power_w == null ? '—' : `${a.derived_max_power_w} W`}</td>
-        <td>${a.settling_down_s == null ? '—' : `${a.settling_down_s} s`}</td>
-        <td>${a.settling_up_s == null ? '—' : `${a.settling_up_s} s`}</td>
-        <td><span class="badge ${createBadgeClass(a.calibration_confidence === 'measured' ? 'ok' : 'warn')}">${a.calibration_confidence}</span></td>`;
-      arraysTable.appendChild(row);
-    });
+    const setpoints = data.setpoints || {};
+    fill('arrays-table', toArray(data.arrays).map((a) => tableRow([
+      a.name,
+      a.output_type,
+      setpoints[a.name],
+      `${a.setpoint_min} – ${a.setpoint_max}`,
+      a.power_sensor_entity,
+      a.w_per_unit,
+      watts(a.derived_max_power_w),
+      a.settling_down_s == null ? null : `${a.settling_down_s} s`,
+      a.settling_up_s == null ? null : `${a.settling_up_s} s`,
+      element(
+        'span',
+        a.calibration_confidence,
+        `badge ${a.calibration_confidence === 'measured' ? 'badge-ok' : 'badge-warn'}`,
+      ),
+    ])));
 
-    const batteriesTable = document.getElementById('batteries-table');
-    batteriesTable.innerHTML = '';
-    toArray(data.batteries).forEach((b) => {
-      const sp = (data.battery_setpoints || {})[b.name];
-      const row = document.createElement('tr');
-      row.innerHTML = `
-        <td>${b.name}</td>
-        <td>${b.max_charge_w} W</td>
-        <td>${b.max_discharge_w} W</td>
-        <td>${sp == null ? '—' : `${sp} W`}</td>`;
-      batteriesTable.appendChild(row);
-    });
+    const batterySetpoints = data.battery_setpoints || {};
+    fill('batteries-table', toArray(data.batteries).map((b) => tableRow([
+      b.name,
+      watts(b.max_charge_w),
+      watts(b.max_discharge_w),
+      watts(batterySetpoints[b.name]),
+    ])));
 
-    const loadsTable = document.getElementById('loads-table');
-    if (loadsTable) {
-      loadsTable.innerHTML = '';
-      toArray(data.loads).forEach((l) => {
-        const sp = (data.load_setpoints || {})[l.name];
-        const row = document.createElement('tr');
-        if (l.load_type === 'switch') {
-          row.innerHTML = `
-            <td>${l.name}</td>
-            <td>switch</td>
-            <td>${l.power_w != null ? `${l.power_w} W` : '—'}</td>
-            <td>—</td>
-            <td>${sp == null ? '—' : (sp > 0 ? 'on' : 'off')}</td>
-            <td>${l.priority}</td>`;
-        } else {
-          row.innerHTML = `
-            <td>${l.name}</td>
-            <td>numeric</td>
-            <td>${l.w_per_unit} W/unit</td>
-            <td>${l.absolute_min_w != null ? `${l.absolute_min_w} W` : '—'}</td>
-            <td>${sp == null ? '—' : sp}</td>
-            <td>${l.priority}</td>`;
-        }
-        loadsTable.appendChild(row);
-      });
-    }
+    const loadSetpoints = data.load_setpoints || {};
+    fill('loads-table', toArray(data.loads).map((l) => {
+      const sp = loadSetpoints[l.name];
+      return tableRow(l.load_type === 'switch'
+        ? [l.name, 'switch', watts(l.power_w), null, sp == null ? null : (sp > 0 ? 'on' : 'off'), l.priority]
+        : [l.name, 'numeric', `${l.w_per_unit} W/unit`, watts(l.absolute_min_w), sp, l.priority]);
+    }));
   }
 
   function parseAndRender(rawText) {

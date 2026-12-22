@@ -149,7 +149,8 @@
       },
       "error": {
         "duplicate_name": "This battery name is already in use.",
-        "name_required": "Battery name cannot be empty."
+        "name_required": "Battery name cannot be empty.",
+        "min_soc_gte_max": "Minimum state of charge must be less than the maximum."
       }
     },
     "load": {
@@ -182,7 +183,7 @@
             "setpoint_min": "Minimum setpoint value",
             "setpoint_max": "Maximum setpoint value",
             "w_per_unit": "Watts per unit (W/unit)",
-            "absolute_min_w": "Minimum active power (W, optional)",
+            "load_absolute_min_w": "Minimum active power (W, optional)",
             "settling_time_s": "Settling time (s)",
             "power_sensor_entity": "Power sensor (optional)",
             "load_priority": "Priority"
@@ -192,7 +193,7 @@
             "setpoint_min": "Lowest allowed setpoint value (typically 0 = off).",
             "setpoint_max": "Highest allowed setpoint value.",
             "w_per_unit": "Power change per unit step. For an EV charger: 230 W/A (single-phase 230 V) or 690 W/A (three-phase 400 V). For a boiler or other load: measure it or check the manual.",
-            "absolute_min_w": "Minimum power when on. Some EV chargers require at least 6 A (1380 W single-phase) and cannot run below this. Set to that minimum, or leave at 0 if your device can go all the way down to zero.",
+            "load_absolute_min_w": "Minimum power when on. Some EV chargers require at least 6 A (1380 W single-phase) and cannot run below this. Set to that minimum, or leave at 0 if your device can go all the way down to zero.",
             "settling_time_s": "Seconds to wait after changing the setpoint before adjusting again. Most EV chargers and inverters need 10–30 s to stabilise.",
             "power_sensor_entity": "Optional sensor measuring actual load power for monitoring.",
             "load_priority": "Lower number = higher priority. The highest-priority load absorbs surplus first and is the last to be reduced."
@@ -380,7 +381,13 @@
   "services": {
     "reset_pid": {
       "name": "Reset PID",
-      "description": "Reset the PID integrator and derivative history."
+      "description": "Reset the PID integrator and derivative history.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Config entry ID to reset. Leave empty to reset the loaded instance."
+        }
+      }
     },
     "recalibrate": {
       "name": "Recalibrate",

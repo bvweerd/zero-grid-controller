@@ -90,7 +90,8 @@
       "error": {
         "min_gte_max": "Minimale setpoint moet kleiner zijn dan maximale.",
         "off_gte_on": "Uitdrempel moet kleiner zijn dan indrempel.",
-        "duplicate_name": "Deze arraynaam is al in gebruik."
+        "duplicate_name": "Deze arraynaam is al in gebruik.",
+        "name_required": "De arraynaam mag niet leeg zijn."
       }
     },
     "battery": {
@@ -148,7 +149,8 @@
       },
       "error": {
         "duplicate_name": "Deze batterijnaam is al in gebruik.",
-        "name_required": "Batterijnaam mag niet leeg zijn."
+        "name_required": "Batterijnaam mag niet leeg zijn.",
+        "min_soc_gte_max": "De minimale laadtoestand moet lager zijn dan de maximale."
       }
     },
     "load": {
@@ -181,7 +183,7 @@
             "setpoint_min": "Minimale setpointwaarde",
             "setpoint_max": "Maximale setpointwaarde",
             "w_per_unit": "Watt per eenheid (W/eenheid)",
-            "absolute_min_w": "Minimaal actief vermogen (W, optioneel)",
+            "load_absolute_min_w": "Minimaal actief vermogen (W, optioneel)",
             "settling_time_s": "Instelttijd (s)",
             "power_sensor_entity": "Vermogensensor (optioneel)",
             "load_priority": "Prioriteit"
@@ -191,7 +193,7 @@
             "setpoint_min": "Laagst toegestane setpointwaarde (doorgaans 0 = uit).",
             "setpoint_max": "Hoogst toegestane setpointwaarde.",
             "w_per_unit": "Vermogenswijziging per setpointeenheid. Voor een EV-lader: 230 W/A (1-fase 230 V) of 690 W/A (3-fase 400 V). Voor een boiler of andere belasting: meet het op of raadpleeg de handleiding.",
-            "absolute_min_w": "Minimaal vermogen wanneer aan. Sommige EV-laders vereisen minimaal 6 A (1380 W 1-fase) en kunnen hier niet onder werken. Stel dit minimum in, of laat op 0 als uw apparaat helemaal naar nul kan.",
+            "load_absolute_min_w": "Minimaal vermogen wanneer aan. Sommige EV-laders vereisen minimaal 6 A (1380 W 1-fase) en kunnen hier niet onder werken. Stel dit minimum in, of laat op 0 als uw apparaat helemaal naar nul kan.",
             "settling_time_s": "Seconden wachten na een setpointwijziging voordat opnieuw bijgestuurd wordt. De meeste EV-laders en omvormers hebben 10–30 s nodig om te stabiliseren.",
             "power_sensor_entity": "Optionele sensor die het werkelijke belastingvermogen meet voor monitoring.",
             "load_priority": "Lagere waarde = hogere prioriteit. De hoogst-prioritaire belasting absorbeert overschot als eerste en wordt het laatste verminderd."
@@ -379,7 +381,13 @@
   "services": {
     "reset_pid": {
       "name": "PID resetten",
-      "description": "Reset de PID-integrator en differentiaalgeschiedenis."
+      "description": "Reset de PID-integrator en differentiaalgeschiedenis.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Config entry ID om te resetten. Laat leeg voor de geladen instantie."
+        }
+      }
     },
     "recalibrate": {
       "name": "Opnieuw kalibreren",

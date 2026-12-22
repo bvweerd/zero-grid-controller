@@ -1,40 +1,69 @@
 {
   "entity": {
     "sensor": {
-      "grid_raw_w": { "default": "mdi:transmission-tower" },
-      "grid_filtered_w": { "default": "mdi:transmission-tower" },
-      "pid_output_w": { "default": "mdi:tune" },
-      "pid_p_w": { "default": "mdi:alpha-p-circle-outline" },
-      "pid_i_w": { "default": "mdi:alpha-i-circle-outline" },
-      "pid_d_w": { "default": "mdi:alpha-d-circle-outline" },
-      "mode": { "default": "mdi:cog-outline" },
-      "status": { "default": "mdi:state-machine" },
-      "learning_status": { "default": "mdi:robot-outline" },
-      "array_setpoint": { "default": "mdi:solar-power" },
-      "array_clipping": { "default": "mdi:solar-power-variant" },
-      "array_gain_k": { "default": "mdi:chart-line" },
-      "array_calibration": { "default": "mdi:check-decagram-outline" }
+      "grid_raw_w": {
+        "default": "mdi:transmission-tower"
+      },
+      "grid_filtered_w": {
+        "default": "mdi:transmission-tower"
+      },
+      "pid_output_w": {
+        "default": "mdi:tune"
+      },
+      "status": {
+        "default": "mdi:state-machine"
+      },
+      "array_setpoint": {
+        "default": "mdi:solar-power"
+      },
+      "battery_setpoint": {
+        "default": "mdi:home-battery"
+      },
+      "load_setpoint": {
+        "default": "mdi:ev-station"
+      },
+      "calibration_status": {
+        "default": "mdi:check-decagram-outline"
+      }
     },
     "binary_sensor": {
-      "battery_clipping": { "default": "mdi:battery-alert" },
-      "array_switch_state": { "default": "mdi:solar-power-variant" }
+      "array_switch_state": {
+        "default": "mdi:solar-power-variant"
+      }
     },
     "number": {
-      "kp": { "default": "mdi:alpha-p-box-outline" },
-      "ki": { "default": "mdi:alpha-i-box-outline" },
-      "kd": { "default": "mdi:alpha-d-box-outline" },
-      "ewm_alpha": { "default": "mdi:filter-outline" },
-      "deadband_w": { "default": "mdi:sine-wave" },
-      "output_max_w": { "default": "mdi:arrow-up-bold-circle-outline" },
-      "settling_time_s": { "default": "mdi:timer-outline" },
-      "w_per_unit": { "default": "mdi:lightning-bolt" }
+      "ewm_alpha": {
+        "default": "mdi:filter-outline"
+      },
+      "deadband_w": {
+        "default": "mdi:sine-wave"
+      }
     },
     "switch": {
-      "array_enabled": { "default": "mdi:power" }
+      "controller_enabled": {
+        "default": "mdi:power"
+      }
+    },
+    "button": {
+      "reset_pid": {
+        "default": "mdi:restart"
+      },
+      "recalibrate": {
+        "default": "mdi:chart-scatter-plot"
+      }
+    },
+    "select": {
+      "control_mode_select": {
+        "default": "mdi:cog-outline"
+      }
     }
   },
   "services": {
-    "reset_pid": { "service": "mdi:restart" },
-    "recalibrate": { "service": "mdi:chart-scatter-plot" }
+    "reset_pid": {
+      "service": "mdi:restart"
+    },
+    "recalibrate": {
+      "service": "mdi:chart-scatter-plot"
+    }
   }
 }

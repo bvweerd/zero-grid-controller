@@ -6,6 +6,7 @@ const {
   unwrapDiagnostics,
   deriveSummary,
   generateTips,
+  parseAndRender,
 } = require('../analyzer');
 
 function samplePayload() {
@@ -53,7 +54,7 @@ function samplePayload() {
         },
       ],
       batteries: [{ name: 'Home battery', max_charge_w: 3600, max_discharge_w: 3600 }],
-      config: { deadband_w: 20.0, ewm_alpha: 0.3, aggressiveness: 'normal', enable_entity: null },
+      config: { deadband_w: 20.0, ewm_alpha: 0.3, aggressiveness: 'normal' },
     },
   };
 }
@@ -130,5 +131,53 @@ describe('generateTips', () => {
     });
     const titles = tips.map((t) => t.title);
     assert.ok(titles.includes('Grid is within deadband'));
+  });
+});
+
+// Just enough DOM to render into; textContent never becomes markup.
+class FakeNode {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.text = '';
+    this.classList = { add() {}, remove() {} };
+  }
+
+  set textContent(value) { this.text = String(value); this.children = []; }
+
+  get textContent() { return this.text + this.children.map((c) => c.textContent).join('|'); }
+
+  set innerHTML(_value) { throw new Error('innerHTML must not be used'); }
+
+  append(...nodes) { this.children.push(...nodes); }
+
+  replaceChildren(...nodes) { this.children = nodes; }
+}
+
+describe('renderUI', () => {
+  test('shows values from the file as text only', (t) => {
+    const nodes = {};
+    globalThis.document = {
+      createElement: (tag) => new FakeNode(tag),
+      getElementById: (id) => (nodes[id] ??= new FakeNode('div')),
+    };
+    t.after(() => delete globalThis.document);
+
+    const payload = samplePayload();
+    payload.data.arrays[1].name = '<img src=x onerror=alert(1)>';
+    payload.data.loads = [
+      { name: 'Boiler', load_type: 'switch', power_w: 2000, priority: 1 },
+      { name: 'EV', load_type: 'numeric', w_per_unit: 230, absolute_min_w: 1380, priority: 2 },
+    ];
+    payload.data.load_setpoints = { Boiler: 1, EV: 6 };
+    parseAndRender(JSON.stringify(payload));
+
+    assert.equal(nodes['summary-status'].textContent, 'active');
+    assert.equal(nodes['arrays-table'].children.length, 2);
+    assert.ok(nodes['arrays-table'].textContent.includes('<img src=x'));
+    assert.ok(nodes['arrays-table'].textContent.includes('3850 W'));
+    assert.ok(nodes['batteries-table'].textContent.includes('-2500 W'));
+    assert.ok(nodes['loads-table'].textContent.includes('Boiler|switch|2000 W|—|on|1'));
+    assert.ok(nodes['loads-table'].textContent.includes('EV|numeric|230 W/unit|1380 W|6|2'));
   });
 });

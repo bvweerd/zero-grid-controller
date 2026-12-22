@@ -25,13 +25,17 @@ from .const import (
     CONF_BATTERY_SENSOR,
     CONF_BATTERY_SETPOINT_ENTITY,
     CONF_BATTERY_SOC_SENSOR,
+    CONF_CALIBRATION_CONFIDENCE,
     CONF_CONTROL_MODE,
     CONF_DEADBAND_W,
+    CONF_DERIVED_MAX_POWER_W,
     CONF_EWM_ALPHA,
     CONF_FAILSAFE_MODE,
     CONF_GRID_EXPORT_SENSORS,
     CONF_GRID_IMPORT_SENSORS,
     CONF_GRID_TIMEOUT_S,
+    CONF_KI,
+    CONF_KP,
     CONF_LOAD_ABSOLUTE_MIN_W,
     CONF_LOAD_NAME,
     CONF_LOAD_POWER_W,
@@ -43,7 +47,9 @@ from .const import (
     CONF_SETPOINT_ENTITY,
     CONF_SETPOINT_MAX,
     CONF_SETPOINT_MIN,
+    CONF_SETTLING_DOWN_S,
     CONF_SETTLING_TIME_S,
+    CONF_SETTLING_UP_S,
     CONF_SWITCH_DEBOUNCE_S,
     CONF_SWITCH_OFF_THRESHOLD_W,
     CONF_SWITCH_ON_THRESHOLD_W,
@@ -89,9 +95,36 @@ _POWER_SENSOR_SINGLE = selector(
 )
 
 
+# Measured by calibration; only valid for the inverter it was measured on.
+_CALIBRATION_KEYS = (
+    CONF_W_PER_UNIT,
+    CONF_CALIBRATION_CONFIDENCE,
+    CONF_DERIVED_MAX_POWER_W,
+    CONF_SETTLING_TIME_S,
+    CONF_SETTLING_DOWN_S,
+    CONF_SETTLING_UP_S,
+)
+
+
 # ---------------------------------------------------------------------------
 # Schemas
 # ---------------------------------------------------------------------------
+
+
+def _optional_entity(key: str, defaults: dict[str, Any]) -> vol.Optional:
+    """Optional entity field that can be left or made empty.
+
+    As a default, the previous value would come back when the user clears the
+    field, and an empty string is rejected by the entity selector.
+    """
+    return vol.Optional(key, description={"suggested_value": defaults.get(key) or None})
+
+
+def _required_entity(key: str, defaults: dict[str, Any]) -> vol.Required:
+    """Required entity field, pre-filled when there is a previous value."""
+    if defaults.get(key):
+        return vol.Required(key, default=defaults[key])
+    return vol.Required(key)
 
 
 def _main_schema(defaults: dict[str, Any]) -> vol.Schema:
@@ -207,14 +240,10 @@ def _array_type_schema(defaults: dict[str, Any]) -> vol.Schema:
 def _array_numeric_schema(defaults: dict[str, Any]) -> vol.Schema:
     return vol.Schema(
         {
-            vol.Required(
-                CONF_SETPOINT_ENTITY,
-                default=defaults.get(CONF_SETPOINT_ENTITY, ""),
-            ): selector({"entity": {"domain": ["number", "input_number"]}}),
-            vol.Optional(
-                CONF_POWER_SENSOR_ENTITY,
-                default=defaults.get(CONF_POWER_SENSOR_ENTITY, ""),
-            ): _POWER_SENSOR_SINGLE,
+            _required_entity(CONF_SETPOINT_ENTITY, defaults): selector(
+                {"entity": {"domain": ["number", "input_number"]}}
+            ),
+            _optional_entity(CONF_POWER_SENSOR_ENTITY, defaults): _POWER_SENSOR_SINGLE,
             vol.Required(
                 CONF_SETPOINT_MIN,
                 default=defaults.get(CONF_SETPOINT_MIN, DEFAULT_SETPOINT_MIN),
@@ -230,10 +259,9 @@ def _array_numeric_schema(defaults: dict[str, Any]) -> vol.Schema:
 def _array_switch_schema(defaults: dict[str, Any]) -> vol.Schema:
     return vol.Schema(
         {
-            vol.Required(
-                CONF_SETPOINT_ENTITY,
-                default=defaults.get(CONF_SETPOINT_ENTITY, ""),
-            ): selector({"entity": {"domain": "switch"}}),
+            _required_entity(CONF_SETPOINT_ENTITY, defaults): selector(
+                {"entity": {"domain": "switch"}}
+            ),
             vol.Required(
                 CONF_SWITCH_ON_THRESHOLD_W,
                 default=defaults.get(
@@ -285,10 +313,7 @@ def _battery_schema(defaults: dict[str, Any]) -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, "")): str,
-            vol.Required(
-                CONF_BATTERY_SENSOR,
-                default=defaults.get(CONF_BATTERY_SENSOR, ""),
-            ): _POWER_SENSOR_SINGLE,
+            _required_entity(CONF_BATTERY_SENSOR, defaults): _POWER_SENSOR_SINGLE,
             vol.Required(
                 CONF_BATTERY_MAX_CHARGE_W,
                 default=defaults.get(
@@ -319,20 +344,15 @@ def _battery_schema(defaults: dict[str, Any]) -> vol.Schema:
                     }
                 }
             ),
-            vol.Required(
-                CONF_BATTERY_SETPOINT_ENTITY,
-                CONF_BATTERY_SOC_SENSOR,
-                default=defaults.get(CONF_BATTERY_SETPOINT_ENTITY, ""),
-            ): selector({"entity": {"domain": ["number", "input_number"]}}),
-            vol.Optional(CONF_BATTERY_SCHEDULE_SENSOR): selector(
+            _required_entity(CONF_BATTERY_SETPOINT_ENTITY, defaults): selector(
+                {"entity": {"domain": ["number", "input_number"]}}
+            ),
+            _optional_entity(CONF_BATTERY_SCHEDULE_SENSOR, defaults): selector(
                 {"entity": {"domain": "sensor", "device_class": "power"}}
             ),
-            vol.Optional(
-                CONF_BATTERY_SOC_SENSOR,
-                description={
-                    "suggested_value": defaults.get(CONF_BATTERY_SOC_SENSOR) or None
-                },
-            ): selector({"entity": {"domain": "sensor", "device_class": "battery"}}),
+            _optional_entity(CONF_BATTERY_SOC_SENSOR, defaults): selector(
+                {"entity": {"domain": "sensor", "device_class": "battery"}}
+            ),
             vol.Optional(
                 CONF_BATTERY_MIN_SOC,
                 default=defaults.get(CONF_BATTERY_MIN_SOC, DEFAULT_BATTERY_MIN_SOC),
@@ -388,7 +408,9 @@ class ArraySubEntryFlow(config_entries.ConfigSubentryFlow):
             elif self._array_name_exists(name, current_id=None):
                 errors[CONF_ARRAY_NAME] = "duplicate_name"
             if not errors:
-                self._draft.update(user_input)
+                if user_input[CONF_OUTPUT_TYPE] != self._draft.get(CONF_OUTPUT_TYPE):
+                    self._draft.pop(CONF_SETPOINT_ENTITY, None)
+                self._draft.update(user_input, **{CONF_ARRAY_NAME: name})
                 return await self._step_params()
         return self.async_show_form(
             step_id="user", data_schema=_array_type_schema(self._draft), errors=errors
@@ -410,7 +432,9 @@ class ArraySubEntryFlow(config_entries.ConfigSubentryFlow):
             elif self._array_name_exists(name, current_id=subentry.subentry_id):
                 errors[CONF_ARRAY_NAME] = "duplicate_name"
             if not errors:
-                self._draft.update(user_input)
+                if user_input[CONF_OUTPUT_TYPE] != self._draft.get(CONF_OUTPUT_TYPE):
+                    self._draft.pop(CONF_SETPOINT_ENTITY, None)
+                self._draft.update(user_input, **{CONF_ARRAY_NAME: name})
                 return await self._step_params()
         return self.async_show_form(
             step_id="reconfigure",
@@ -429,11 +453,12 @@ class ArraySubEntryFlow(config_entries.ConfigSubentryFlow):
             ):
                 errors[CONF_SETPOINT_MIN] = "min_gte_max"
             if not errors:
+                self._draft.pop(CONF_POWER_SENSOR_ENTITY, None)
                 self._draft.update(user_input)
                 return self._finish()
         return self.async_show_form(
             step_id="numeric_params",
-            data_schema=_array_numeric_schema(self._draft),
+            data_schema=_array_numeric_schema({**self._draft, **(user_input or {})}),
             errors=errors,
         )
 
@@ -452,7 +477,7 @@ class ArraySubEntryFlow(config_entries.ConfigSubentryFlow):
                 return self._finish()
         return self.async_show_form(
             step_id="switch_params",
-            data_schema=_array_switch_schema(self._draft),
+            data_schema=_array_switch_schema({**self._draft, **(user_input or {})}),
             errors=errors,
         )
 
@@ -472,18 +497,26 @@ class ArraySubEntryFlow(config_entries.ConfigSubentryFlow):
         return await self.async_step_numeric_params()
 
     def _finish(self) -> SubentryFlowResult:
-        data = {
-            **self._draft,
-            CONF_W_PER_UNIT: self._draft.get(CONF_W_PER_UNIT, DEFAULT_W_PER_UNIT),
-            "calibration_confidence": self._draft.get(
-                "calibration_confidence", CALIBRATION_CONFIDENCE_ESTIMATED
-            ),
-        }
+        data = dict(self._draft)
+        if self._reconfigure_mode:
+            previous = self._get_reconfigure_subentry().data
+            if any(
+                data.get(key) != previous.get(key)
+                for key in (CONF_OUTPUT_TYPE, CONF_SETPOINT_ENTITY)
+            ):
+                # Another inverter or unit: the calibration no longer applies.
+                for key in _CALIBRATION_KEYS:
+                    data.pop(key, None)
+        data.setdefault(CONF_W_PER_UNIT, DEFAULT_W_PER_UNIT)
+        data.setdefault(CONF_CALIBRATION_CONFIDENCE, CALIBRATION_CONFIDENCE_ESTIMATED)
         if self._reconfigure_mode:
             return self.async_update_and_abort(
-                self._get_entry(), self._get_reconfigure_subentry(), data=data
+                self._get_entry(),
+                self._get_reconfigure_subentry(),
+                title=data[CONF_ARRAY_NAME],
+                data=data,
             )
-        return self.async_create_entry(title=self._draft[CONF_ARRAY_NAME], data=data)
+        return self.async_create_entry(title=data[CONF_ARRAY_NAME], data=data)
 
 
 # ---------------------------------------------------------------------------
@@ -494,23 +527,18 @@ class ArraySubEntryFlow(config_entries.ConfigSubentryFlow):
 class BatterySubEntryFlow(config_entries.ConfigSubentryFlow):
     """Flow for adding or editing a battery subentry."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._draft: dict[str, Any] = {}
-
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Single step: all battery settings."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            name = str(user_input.get(CONF_NAME) or "").strip()
-            if not name:
-                errors[CONF_NAME] = "name_required"
-            elif self._name_exists(name, current_id=None):
-                errors[CONF_NAME] = "duplicate_name"
+            errors = self._validate(user_input, current_id=None)
             if not errors:
-                return self.async_create_entry(title=name, data=user_input)
+                name = user_input[CONF_NAME].strip()
+                return self.async_create_entry(
+                    title=name, data={**user_input, CONF_NAME: name}
+                )
         return self.async_show_form(
             step_id="user",
             data_schema=_battery_schema(user_input or {}),
@@ -521,15 +549,39 @@ class BatterySubEntryFlow(config_entries.ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Reconfigure: pre-filled battery settings."""
-        if not self._draft:
-            self._draft = dict(self._get_reconfigure_subentry().data)
+        subentry = self._get_reconfigure_subentry()
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_update_and_abort(
-                self._get_entry(), self._get_reconfigure_subentry(), data=user_input
-            )
+            errors = self._validate(user_input, current_id=subentry.subentry_id)
+            if not errors:
+                name = user_input[CONF_NAME].strip()
+                return self.async_update_and_abort(
+                    self._get_entry(),
+                    subentry,
+                    title=name,
+                    data={**user_input, CONF_NAME: name},
+                )
         return self.async_show_form(
-            step_id="reconfigure", data_schema=_battery_schema(self._draft)
+            step_id="reconfigure",
+            data_schema=_battery_schema(
+                dict(subentry.data) if user_input is None else user_input
+            ),
+            errors=errors,
         )
+
+    def _validate(
+        self, user_input: dict[str, Any], current_id: str | None
+    ) -> dict[str, str]:
+        name = str(user_input.get(CONF_NAME) or "").strip()
+        if not name:
+            return {CONF_NAME: "name_required"}
+        if self._name_exists(name, current_id=current_id):
+            return {CONF_NAME: "duplicate_name"}
+        if float(user_input.get(CONF_BATTERY_MIN_SOC, DEFAULT_BATTERY_MIN_SOC)) >= (
+            float(user_input.get(CONF_BATTERY_MAX_SOC, DEFAULT_BATTERY_MAX_SOC))
+        ):
+            return {CONF_BATTERY_MIN_SOC: "min_soc_gte_max"}
+        return {}
 
     def _name_exists(self, name: str, current_id: str | None) -> bool:
         for se in self._get_entry().subentries.values():
@@ -569,10 +621,9 @@ def _load_type_schema(defaults: dict[str, Any]) -> vol.Schema:
 def _load_numeric_schema(defaults: dict[str, Any]) -> vol.Schema:
     return vol.Schema(
         {
-            vol.Required(
-                CONF_SETPOINT_ENTITY,
-                default=defaults.get(CONF_SETPOINT_ENTITY, ""),
-            ): selector({"entity": {"domain": ["number", "input_number"]}}),
+            _required_entity(CONF_SETPOINT_ENTITY, defaults): selector(
+                {"entity": {"domain": ["number", "input_number"]}}
+            ),
             vol.Required(
                 CONF_SETPOINT_MIN,
                 default=defaults.get(CONF_SETPOINT_MIN, DEFAULT_SETPOINT_MIN),
@@ -620,10 +671,7 @@ def _load_numeric_schema(defaults: dict[str, Any]) -> vol.Schema:
                     }
                 }
             ),
-            vol.Optional(
-                CONF_POWER_SENSOR_ENTITY,
-                default=defaults.get(CONF_POWER_SENSOR_ENTITY, ""),
-            ): _POWER_SENSOR_SINGLE,
+            _optional_entity(CONF_POWER_SENSOR_ENTITY, defaults): _POWER_SENSOR_SINGLE,
             vol.Optional(
                 CONF_LOAD_PRIORITY,
                 default=defaults.get(CONF_LOAD_PRIORITY, DEFAULT_LOAD_PRIORITY),
@@ -635,10 +683,9 @@ def _load_numeric_schema(defaults: dict[str, Any]) -> vol.Schema:
 def _load_switch_schema(defaults: dict[str, Any]) -> vol.Schema:
     return vol.Schema(
         {
-            vol.Required(
-                CONF_SETPOINT_ENTITY,
-                default=defaults.get(CONF_SETPOINT_ENTITY, ""),
-            ): selector({"entity": {"domain": ["switch", "input_boolean"]}}),
+            _required_entity(CONF_SETPOINT_ENTITY, defaults): selector(
+                {"entity": {"domain": ["switch", "input_boolean"]}}
+            ),
             vol.Required(
                 CONF_LOAD_POWER_W,
                 default=defaults.get(CONF_LOAD_POWER_W, 0),
@@ -693,7 +740,9 @@ class LoadSubEntryFlow(config_entries.ConfigSubentryFlow):
             elif self._load_name_exists(name, current_id=None):
                 errors[CONF_LOAD_NAME] = "duplicate_name"
             if not errors:
-                self._draft.update(user_input)
+                if user_input[CONF_LOAD_TYPE] != self._draft.get(CONF_LOAD_TYPE):
+                    self._draft.pop(CONF_SETPOINT_ENTITY, None)
+                self._draft.update(user_input, **{CONF_LOAD_NAME: name})
                 return await self._step_params()
         return self.async_show_form(
             step_id="user", data_schema=_load_type_schema(self._draft), errors=errors
@@ -715,7 +764,9 @@ class LoadSubEntryFlow(config_entries.ConfigSubentryFlow):
             elif self._load_name_exists(name, current_id=subentry.subentry_id):
                 errors[CONF_LOAD_NAME] = "duplicate_name"
             if not errors:
-                self._draft.update(user_input)
+                if user_input[CONF_LOAD_TYPE] != self._draft.get(CONF_LOAD_TYPE):
+                    self._draft.pop(CONF_SETPOINT_ENTITY, None)
+                self._draft.update(user_input, **{CONF_LOAD_NAME: name})
                 return await self._step_params()
         return self.async_show_form(
             step_id="reconfigure",
@@ -734,15 +785,15 @@ class LoadSubEntryFlow(config_entries.ConfigSubentryFlow):
             ):
                 errors[CONF_SETPOINT_MIN] = "min_gte_max"
             if not errors:
-                # Strip absolute_min_w if set to 0 (means "not used")
-                draft = dict(user_input)
-                if not draft.get(CONF_LOAD_ABSOLUTE_MIN_W):
-                    draft.pop(CONF_LOAD_ABSOLUTE_MIN_W, None)
-                self._draft.update(draft)
+                self._draft.pop(CONF_POWER_SENSOR_ENTITY, None)
+                self._draft.update(user_input)
+                if not self._draft.get(CONF_LOAD_ABSOLUTE_MIN_W):
+                    # 0 means "not used"
+                    self._draft.pop(CONF_LOAD_ABSOLUTE_MIN_W, None)
                 return self._finish()
         return self.async_show_form(
             step_id="numeric_params",
-            data_schema=_load_numeric_schema(self._draft),
+            data_schema=_load_numeric_schema({**self._draft, **(user_input or {})}),
             errors=errors,
         )
 
@@ -777,9 +828,12 @@ class LoadSubEntryFlow(config_entries.ConfigSubentryFlow):
         data = dict(self._draft)
         if self._reconfigure_mode:
             return self.async_update_and_abort(
-                self._get_entry(), self._get_reconfigure_subentry(), data=data
+                self._get_entry(),
+                self._get_reconfigure_subentry(),
+                title=data[CONF_LOAD_NAME],
+                data=data,
             )
-        return self.async_create_entry(title=self._draft[CONF_LOAD_NAME], data=data)
+        return self.async_create_entry(title=data[CONF_LOAD_NAME], data=data)
 
 
 # ---------------------------------------------------------------------------
@@ -850,7 +904,14 @@ class ZeroGridOptionsFlow(config_entries.OptionsFlow):
             ):
                 errors["base"] = "no_sensors"
             if not errors:
-                return self.async_create_entry(data=user_input)
+                # Keep what this form does not show, above all that the
+                # controller was switched off. Gains follow the aggressiveness.
+                hidden = {
+                    key: value
+                    for key, value in self._config_entry.options.items()
+                    if key not in (CONF_KP, CONF_KI)
+                }
+                return self.async_create_entry(data={**hidden, **user_input})
         return self.async_show_form(
             step_id="init",
             data_schema=_main_schema(user_input or defaults),
