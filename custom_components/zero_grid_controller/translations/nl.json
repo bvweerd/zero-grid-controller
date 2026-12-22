@@ -12,14 +12,16 @@
           "ewm_alpha": "Signaalfiltering (0 = zwaar, 1 = geen)",
           "aggressiveness": "Reactiesnelheid",
           "control_mode": "Regelmodus",
-          "failsafe_mode": "Failsafe-gedrag"
+          "failsafe_mode": "Failsafe-gedrag",
+          "grid_timeout_s": "Time-out netmeter (s)"
         },
         "data_description": {
           "deadband_w": "Gridschommelingen binnen ±deze waarde worden genegeerd. Voorkomt constante micro-aanpassingen als het al bijna nul is. Begin met 20 W.",
           "ewm_alpha": "Hoe snel de controller reageert op gridwijzigingen. Lager = vloeiender maar trager (0,1), hoger = sneller maar grilliger (0,5). Standaard 0,3 is geschikt voor de meeste systemen.",
           "aggressiveness": "Hoe snel de controller reageert na kalibratie. Voorzichtig = stabiel, traag. Normaal = uitgebalanceerd. Snel = vlug, kan overshoot geven.",
           "control_mode": "zero_grid: voorkomt zowel import als export. zero_import: staat export toe, voorkomt import. zero_export: staat import toe, voorkomt export. maximize_export: PV maximaal, belastingen uit. maximize_import: PV uit, belastingen maximaal.",
-          "failsafe_mode": "Wat de regelaar met de PV-limieten doet als de netmeting niet beschikbaar is of de regelaar is uitgeschakeld. Maximaliseren = PV naar vol vermogen (eigen verbruik). Begrenzen = PV naar minimum (nul-export-verplichting)."
+          "failsafe_mode": "Wat de regelaar met de PV-limieten doet als de netmeting niet beschikbaar is of de regelaar is uitgeschakeld. Maximaliseren = PV naar vol vermogen (eigen verbruik). Begrenzen = PV naar minimum (nul-export-verplichting).",
+          "grid_timeout_s": "Zonder nieuwe meting binnen deze tijd geldt de netmeter als niet beschikbaar en treedt het failsafe-gedrag in werking. 0 schakelt deze controle uit. Verhoog de waarde voor een meter die alleen wijzigingen meldt en minutenlang gelijk kan blijven."
         }
       }
     },
@@ -231,14 +233,16 @@
           "ewm_alpha": "Signaalfiltering (0 = zwaar, 1 = geen)",
           "aggressiveness": "Reactiesnelheid",
           "control_mode": "Regelmodus",
-          "failsafe_mode": "Failsafe-gedrag"
+          "failsafe_mode": "Failsafe-gedrag",
+          "grid_timeout_s": "Time-out netmeter (s)"
         },
         "data_description": {
           "deadband_w": "Gridschommelingen binnen ±deze waarde worden genegeerd. Voorkomt constante micro-aanpassingen als het al bijna nul is. Begin met 20 W.",
           "ewm_alpha": "Hoe snel de controller reageert op gridwijzigingen. Lager = vloeiender maar trager (0,1), hoger = sneller maar grilliger (0,5). Standaard 0,3 is geschikt voor de meeste systemen.",
           "aggressiveness": "Hoe snel de controller reageert na kalibratie. Voorzichtig = stabiel, traag. Normaal = uitgebalanceerd. Snel = vlug, kan overshoot geven.",
           "control_mode": "zero_grid: voorkomt zowel import als export. zero_import: staat export toe, voorkomt import. zero_export: staat import toe, voorkomt export. maximize_export: PV maximaal, belastingen uit. maximize_import: PV uit, belastingen maximaal.",
-          "failsafe_mode": "Wat de regelaar met de PV-limieten doet als de netmeting niet beschikbaar is of de regelaar is uitgeschakeld. Maximaliseren = PV naar vol vermogen (eigen verbruik). Begrenzen = PV naar minimum (nul-export-verplichting)."
+          "failsafe_mode": "Wat de regelaar met de PV-limieten doet als de netmeting niet beschikbaar is of de regelaar is uitgeschakeld. Maximaliseren = PV naar vol vermogen (eigen verbruik). Begrenzen = PV naar minimum (nul-export-verplichting).",
+          "grid_timeout_s": "Zonder nieuwe meting binnen deze tijd geldt de netmeter als niet beschikbaar en treedt het failsafe-gedrag in werking. 0 schakelt deze controle uit. Verhoog de waarde voor een meter die alleen wijzigingen meldt en minutenlang gelijk kan blijven."
         }
       }
     }
@@ -364,7 +368,7 @@
   "issues": {
     "grid_sensor_unavailable": {
       "title": "Gridsensor niet beschikbaar",
-      "description": "De geconfigureerde gridsensoren zijn niet beschikbaar. Zero Grid Controller kan het gridvermogen niet meten en heeft een veilige toestand aangenomen. Controleer of de gridsensoren online zijn en geldige waarden rapporteren."
+      "description": "De geconfigureerde gridsensoren zijn niet beschikbaar of melden geen nieuwe waarden meer. Zero Grid Controller kan het gridvermogen niet meten en heeft een veilige toestand aangenomen. Controleer of de gridsensoren online zijn en geldige waarden rapporteren."
     }
   },
   "exceptions": {

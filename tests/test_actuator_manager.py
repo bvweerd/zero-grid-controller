@@ -112,12 +112,14 @@ async def test_write_setpoint_switch_turn_off(hass_mock):
     assert call[1] == "turn_off"
 
 
-async def test_write_setpoint_switch_skips_unavailable(hass_mock):
+async def test_write_setpoint_switch_raises_on_unavailable(hass_mock):
+    """The caller must learn that the switch never got the command."""
     manager = ActuatorManager(hass_mock)
     array = _make_array(output_type=OUTPUT_TYPE_SWITCH)
     hass_mock.states.get.return_value = MagicMock(state="unknown")
 
-    await manager.write_setpoint(array, 1.0)
+    with pytest.raises(HomeAssistantError, match="unavailable"):
+        await manager.write_setpoint(array, 1.0)
 
     hass_mock.services.async_call.assert_not_called()
 

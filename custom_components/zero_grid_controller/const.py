@@ -22,6 +22,7 @@ CONF_KI = "ki"
 CONF_KD = "kd"
 CONF_OUTPUT_MAX_W = "output_max_w"
 CONF_AGGRESSIVENESS = "aggressiveness"
+CONF_GRID_TIMEOUT_S = "grid_timeout_s"
 
 # Array subentry config keys
 CONF_ARRAY_NAME = "array_name"
@@ -71,6 +72,7 @@ DEFAULT_KI = 0.02
 DEFAULT_KD = 0.0
 DEFAULT_OUTPUT_MAX_W = 10000.0
 DEFAULT_W_PER_UNIT = 10.0
+DEFAULT_W_PER_UNIT_WATT = 1.0  # output type "watt": the setpoint is in W
 DEFAULT_SETTLING_TIME_S = 15
 DEFAULT_SETPOINT_MIN = 0.0
 DEFAULT_SETPOINT_MAX = 100.0
@@ -116,6 +118,19 @@ FAILSAFE_MODE_CURTAIL = "curtail"  # PV to min (zero-export requirements)
 DEFAULT_FAILSAFE_MODE = FAILSAFE_MODE_MAXIMIZE
 # Consecutive unavailable grid reads tolerated (state held) before failsafe.
 GRID_UNAVAILABLE_TOLERANCE_CYCLES = 3
+# A grid meter that has not reported anything for this long counts as
+# unavailable, even though Home Assistant still shows its last value. 0 = off.
+DEFAULT_GRID_TIMEOUT_S = 300.0
+
+# A service call that does not return must not block the control loop.
+SERVICE_CALL_TIMEOUT_S = 10.0
+
+# After a setpoint change the controller waits for a grid reading taken after the
+# settling time, but no longer than this on top of it (slow-polling meters).
+GRID_SAMPLE_WAIT_MAX_S = 90.0
+# Output of an array is only used to find its real operating point when the
+# power sensor reported this recently.
+ARRAY_POWER_MAX_AGE_S = 60.0
 
 # Calibration constants
 CALIB_MAX_GRID_W = 3000.0  # Abort if |grid_w| exceeds this during calibration

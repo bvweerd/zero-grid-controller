@@ -7,16 +7,21 @@ import time
 from dataclasses import dataclass, field
 
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .actuator_manager import ActuatorManager
 from .array import ArrayConfig
 from .battery import BatteryConfig
 from .const import (
+    ARRAY_POWER_MAX_AGE_S,
     BATTERY_PENDING_S,
     BATTERY_WRITE_THRESHOLD_W,
+    CALIBRATION_CONFIDENCE_MEASURED,
     CONTROL_DT_MAX,
     CONTROL_DT_MIN,
+    CONTROL_INTERVAL_S,
     DEFAULT_FAILSAFE_MODE,
+    GRID_SAMPLE_WAIT_MAX_S,
     PV_RECOVERY_STEP_W,
     PV_RECOVERY_TRACKING_TOLERANCE_W,
     STATUS_ACTIVE,
@@ -28,7 +33,13 @@ from .const import (
 )
 from .load import LoadConfig
 from .pid import PIDController
-from .utils import clamp, power_unit_factor
+from .utils import (
+    available_state,
+    clamp,
+    last_reported,
+    read_number,
+    read_power_w,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +115,14 @@ class ControlEngine:
         self._settling_until: dict[str, float] = {}
         self._load_settling_until: dict[str, float] = {}
         self._battery_pending_until: dict[str, float] = {}
+        # When the grid reading of this cycle was taken (monotonic clock).
+        self._sample_time: float = 0.0
+        self._sample_interval_s: float = 0.0
+        # Restart the filter at the first reading taken after this moment.
+        self._reseed_filter_after: float | None = None
+        # Entity value we already tried to correct once, by entity id.
+        self._reasserted: dict[str, float | str | None] = {}
+        self._last_soc: dict[str, float] = {}
         self._schedule_unavailable: set[str] = set()
         self._soc_unavailable: set[str] = set()
 
@@ -166,31 +185,44 @@ class ControlEngine:
         active_battery_names: set[str],
         active_load_names: set[str],
     ) -> None:
-        """Remove setpoint/settling keys for subentries that no longer exist."""
-        self._current_setpoints = {
-            k: v for k, v in self._current_setpoints.items() if k in active_array_names
-        }
-        self._settling_until = {
-            k: v for k, v in self._settling_until.items() if k in active_array_names
-        }
-        self._current_load_setpoints = {
-            k: v
-            for k, v in self._current_load_setpoints.items()
-            if k in active_load_names
-        }
-        self._load_settling_until = {
-            k: v for k, v in self._load_settling_until.items() if k in active_load_names
-        }
-        self._current_battery_setpoints = {
-            k: v
-            for k, v in self._current_battery_setpoints.items()
-            if k in active_battery_names
-        }
-        self._battery_pending_until = {
-            k: v
-            for k, v in self._battery_pending_until.items()
-            if k in active_battery_names
-        }
+        """Remove setpoint/settling keys for subentries that no longer exist.
+
+        In place: a running calibration holds a reference to the array dict.
+        """
+        for active, stores in (
+            (active_array_names, (self._current_setpoints, self._settling_until)),
+            (
+                active_load_names,
+                (self._current_load_setpoints, self._load_settling_until),
+            ),
+            (
+                active_battery_names,
+                (
+                    self._current_battery_setpoints,
+                    self._battery_pending_until,
+                    self._last_soc,
+                ),
+            ),
+        ):
+            for store in stores:
+                for name in store.keys() - active:
+                    del store[name]
+
+    async def enter_safe_state(
+        self,
+        arrays: list[ArrayConfig],
+        batteries: list[BatteryConfig],
+        loads: list[LoadConfig],
+    ) -> None:
+        """Move every actuator to the configured fail-safe position."""
+        await self._actuators.enter_safe_state(
+            arrays,
+            batteries,
+            self._current_setpoints,
+            self._failsafe_mode,
+            self._current_battery_setpoints,
+        )
+        await self._actuators.enter_load_safe_state(loads, self._current_load_setpoints)
 
     async def run_cycle(
         self,
@@ -200,12 +232,20 @@ class ControlEngine:
         loads: list[LoadConfig],
         enabled: bool,
         calibrating: bool,
+        grid_age_s: float = 0.0,
     ) -> ControlCycleResult:
         """Execute one full control cycle.
 
         *grid_raw* is None when the grid sensors are unavailable.
+        *grid_age_s* is how long ago the meter reported it.
         """
         now = time.monotonic()
+        sample_time = now - grid_age_s
+        # Reports of the same reading differ by clock jitter only.
+        if sample_time > self._sample_time + 0.5:
+            if self._sample_time > 0:
+                self._sample_interval_s = sample_time - self._sample_time
+            self._sample_time = sample_time
         dt = clamp(now - self._last_update, CONTROL_DT_MIN, CONTROL_DT_MAX)
         self._last_update = now
 
@@ -216,10 +256,8 @@ class ControlEngine:
             # not bias the first cycles after an outage.
             self._filtered_w = None
             self._filter_sample_count = 0
-            await self._actuators.enter_safe_state(
-                arrays, batteries, self._current_setpoints, self._failsafe_mode
-            )
-            await self._enter_load_safe_state(loads)
+            self._reseed_filter_after = None
+            await self.enter_safe_state(arrays, batteries, loads)
             return ControlCycleResult(
                 grid_raw_w=0.0,
                 grid_filtered_w=0.0,
@@ -228,8 +266,15 @@ class ControlEngine:
             )
 
         # 2. EWM filter
-        if self._filtered_w is None:
+        reseed = (
+            self._reseed_filter_after is not None
+            and self._sample_time >= self._reseed_filter_after
+        )
+        if self._filtered_w is None or reseed:
+            # First reading since the last correction settled: older samples
+            # describe an error that has been corrected already.
             self._filtered_w = grid_raw
+            self._reseed_filter_after = None
         else:
             self._filtered_w = (
                 self._ewm_alpha * grid_raw + (1 - self._ewm_alpha) * self._filtered_w
@@ -259,16 +304,14 @@ class ControlEngine:
         # 4. Enable check
         if not enabled:
             self._pid.reset()
-            await self._actuators.enter_safe_state(
-                arrays, batteries, self._current_setpoints, self._failsafe_mode
-            )
-            await self._enter_load_safe_state(loads)
+            await self.enter_safe_state(arrays, batteries, loads)
             return ControlCycleResult(
                 grid_raw_w=grid_raw,
                 grid_filtered_w=filtered,
                 pid_output_w=0.0,
                 status=STATUS_DISABLED,
                 setpoints=dict(self._current_setpoints),
+                battery_setpoints=dict(self._current_battery_setpoints),
                 load_setpoints=dict(self._current_load_setpoints),
             )
 
@@ -297,6 +340,9 @@ class ControlEngine:
                 load_setpoints=dict(self._current_load_setpoints),
                 battery_setpoints=dict(self._current_battery_setpoints),
             )
+
+        await self._reassert_setpoints(arrays, batteries, now)
+        self._refine_estimated_gain(arrays, now)
 
         # 5. Reactive battery state (pure reads) and PV recovery bias.
         # Recovery adds a virtual import so curtailed arrays gradually reopen
@@ -333,7 +379,11 @@ class ControlEngine:
 
         # 5a. Deadband check (recovery deliberately bypasses the deadband —
         # the whole point is to act while the grid is already balanced)
-        if abs(filtered) < self._deadband_w and recovery_w == 0.0:
+        if (
+            abs(filtered) < self._deadband_w
+            and recovery_w == 0.0
+            and not self._schedule_moved(scheduled_batteries, schedule_values)
+        ):
             self._pid.freeze_integrator()
             return ControlCycleResult(
                 grid_raw_w=grid_raw,
@@ -387,22 +437,8 @@ class ControlEngine:
                 )
                 # SoC limits also bound the corrected target: no charging at
                 # or above max_soc, no discharging at or below min_soc.
-                soc = (
-                    self.read_sensor_safe(battery.soc_sensor_entity)
-                    if battery.soc_sensor_entity
-                    else None
-                )
-                lower = (
-                    0.0
-                    if soc is not None and soc >= battery.max_soc
-                    else -battery.max_charge_w
-                )
-                upper = (
-                    0.0
-                    if soc is not None and soc <= battery.min_soc
-                    else battery.max_discharge_w
-                )
-                target = clamp(schedule_w + correction, lower, upper)
+                charge_cap, discharge_cap = self._battery_caps(battery)
+                target = clamp(schedule_w + correction, -charge_cap, discharge_cap)
 
                 actual = self.read_power_w(battery.sensor_entity)
                 if actual is None:
@@ -499,8 +535,11 @@ class ControlEngine:
         # Saturation anti-windup: freeze integrator when actuators cannot
         # absorb the requested correction (settling timers or at physical
         # limits).  Prevents further wind-up while the system is saturated.
+        # Unwinding stays possible: an integral that opposes the error can
+        # shrink the output below one setpoint unit, and freezing it there
+        # would leave the grid error standing for good.
         if abs(pid_output) > 1.0 and abs(final_remaining) >= 0.95 * abs(pid_output):
-            self._pid.freeze_integrator()
+            self._pid.freeze_integrator(allow_unwind=True)
 
         # 7c. Switch loads: feedforward of numeric load AND array changes
         # so switch decisions do not double-take corrections made this cycle
@@ -527,32 +566,200 @@ class ControlEngine:
 
     def read_sensor_safe(self, entity_id: str) -> float | None:
         """Read a sensor state as float, returning None on unavailable/non-numeric."""
-        state = self._hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return None
-        try:
-            return float(state.state)
-        except ValueError:
-            return None
+        return read_number(self._hass, entity_id)
 
     def read_power_w(self, entity_id: str) -> float | None:
         """Read a power sensor in Watts, converting kW/MW/mW units."""
-        state = self._hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return None
-        try:
-            value = float(state.state)
-        except ValueError:
-            return None
-        attributes = getattr(state, "attributes", None) or {}
-        return value * power_unit_factor(attributes.get("unit_of_measurement"))
+        return read_power_w(self._hass, entity_id)
 
     def entity_state(self, entity_id: str) -> str | None:
         """Return entity state string, or None if missing/unavailable/unknown."""
-        state = self._hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
+        state = available_state(self._hass, entity_id)
+        return None if state is None else str(state.state)
+
+    # ------------------------------------------------------------------
+    # Settling and supervision of the actuators
+    # ------------------------------------------------------------------
+
+    def _settled(self, until: float, now: float) -> bool:
+        """Return True once a grid reading shows the effect of the last change.
+
+        A meter that reports every 30-60 s still shows the old error when the
+        settling time is over; correcting that again makes the loop oscillate.
+        """
+        if now < until:
+            return False
+        return self._sample_time >= until or now >= until + GRID_SAMPLE_WAIT_MAX_S
+
+    def _start_settling(
+        self, store: dict[str, float], name: str, now: float, settle_s: float
+    ) -> None:
+        """Lock an actuator until its change has settled.
+
+        A meter slower than the control cycle gives the filter too few samples
+        to forget the error that was just corrected, so the filter then starts
+        again afterwards. With a fast meter it keeps running and smooths noise.
+        """
+        until = now + settle_s
+        store[name] = until
+        slow_meter = self._sample_interval_s > 1.5 * CONTROL_INTERVAL_S
+        if settle_s > 0 and slow_meter:
+            self._reseed_filter_after = max(self._reseed_filter_after or 0.0, until)
+
+    async def _reassert_setpoints(
+        self, arrays: list[ArrayConfig], batteries: list[BatteryConfig], now: float
+    ) -> None:
+        """Repeat a setpoint that the device no longer has.
+
+        An inverter that restarts goes back to its own limit. The controller
+        works with increments on what it commanded last, so it would not
+        notice: believing the limit is already at its minimum, it would never
+        write again. When the device reports the same deviation after a second
+        attempt it does not accept the value, and its own value is adopted.
+        """
+        for array in arrays:
+            commanded = self._current_setpoints.get(array.name)
+            if (
+                commanded is None
+                or not self._settled(self._settling_until.get(array.name, 0.0), now)
+                or not self._actuators.reported_since_write(array.setpoint_entity)
+            ):
+                continue
+            if self._actuators.array_matches(array, commanded):
+                self._reasserted.pop(array.setpoint_entity, None)
+                continue
+            reported = self.entity_state(array.setpoint_entity)
+            if self._reasserted.get(array.setpoint_entity) == reported:
+                adopted = self._array_entity_setpoint(array)
+                if adopted is not None:
+                    self._current_setpoints[array.name] = adopted
+                continue
+            self._log_deviation(array.name, reported, commanded)
+            try:
+                await self._actuators.write_setpoint(array, commanded)
+            except Exception:
+                _LOGGER.exception("Failed to repeat setpoint for %s", array.name)
+                continue
+            self._reasserted[array.setpoint_entity] = reported
+            self._start_settling(
+                self._settling_until, array.name, now, array.settling_time_s
+            )
+
+        for battery in batteries:
+            entity_id = battery.setpoint_entity
+            commanded = self._current_battery_setpoints.get(battery.name)
+            if (
+                commanded is None
+                or now < self._battery_pending_until.get(battery.name, 0.0)
+                or not self._actuators.reported_since_write(entity_id)
+            ):
+                continue
+            if self._actuators.numeric_matches(entity_id, commanded):
+                self._reasserted.pop(entity_id, None)
+                continue
+            reported = self.entity_state(entity_id)
+            if self._reasserted.get(entity_id) == reported:
+                value = self.read_sensor_safe(entity_id)
+                if value is not None:
+                    self._current_battery_setpoints[battery.name] = value
+                continue
+            self._log_deviation(battery.name, reported, commanded)
+            try:
+                await self._actuators.write_numeric_entity(entity_id, commanded)
+            except Exception:
+                _LOGGER.exception("Failed to repeat setpoint for %s", battery.name)
+                continue
+            self._reasserted[entity_id] = reported
+            self._battery_pending_until[battery.name] = now + BATTERY_PENDING_S
+
+    @staticmethod
+    def _log_deviation(name: str, reported: str | None, commanded: float) -> None:
+        _LOGGER.warning(
+            "%s reports setpoint %s instead of %s; sending it again",
+            name,
+            reported,
+            commanded,
+        )
+
+    def _array_entity_setpoint(self, array: ArrayConfig) -> float | None:
+        """Return the array's setpoint as its entity shows it, or None."""
+        if array.is_switch:
+            state = self.entity_state(array.setpoint_entity)
+            if state is None:
+                return None
+            return array.setpoint_max if state == "on" else array.setpoint_min
+        value = self.read_sensor_safe(array.setpoint_entity)
+        if value is None:
             return None
-        return str(state.state)
+        return clamp(value, array.setpoint_min, array.setpoint_max)
+
+    def _array_power_w(self, array: ArrayConfig) -> float | None:
+        """Return the array's measured output, or None without a recent reading."""
+        if array.power_sensor_entity is None:
+            return None
+        report = last_reported(self._hass, array.power_sensor_entity)
+        if (
+            report is None
+            or (dt_util.utcnow() - report).total_seconds() > ARRAY_POWER_MAX_AGE_S
+        ):
+            return None
+        return self.read_power_w(array.power_sensor_entity)
+
+    def _refine_estimated_gain(self, arrays: list[ArrayConfig], now: float) -> None:
+        """Raise an estimated W/unit that the measured output proves too low.
+
+        An array cannot deliver more than its limit allows, so output divided
+        by setpoint is a lower bound for W/unit. Without this a 5 kW inverter
+        left at the default of 10 W/unit gets a loop gain of 5 and oscillates.
+        Only valid while the setpoint has not moved for a while: right after a
+        reduction the output still belongs to the previous setpoint.
+        """
+        for array in arrays:
+            if (
+                array.is_switch
+                or array.calibration_confidence == CALIBRATION_CONFIDENCE_MEASURED
+                or now
+                < self._settling_until.get(array.name, 0.0) + ARRAY_POWER_MAX_AGE_S
+            ):
+                continue
+            setpoint = self._current_setpoints.get(array.name)
+            if setpoint is None:
+                setpoint = self._array_entity_setpoint(array)
+            power_w = self._array_power_w(array)
+            if power_w is None or setpoint is None:
+                continue
+            if setpoint < 0.1 * array.setpoint_max:
+                continue
+            bound = power_w / setpoint
+            if bound > 1.1 * array.w_per_unit:
+                _LOGGER.info(
+                    "%s delivers %.0f W at setpoint %g: using %.1f W/unit instead"
+                    " of the estimated %.1f. Run calibration for an exact value",
+                    array.name,
+                    power_w,
+                    setpoint,
+                    bound,
+                    array.w_per_unit,
+                )
+                array.w_per_unit = bound
+
+    def _curtail_base(self, array: ArrayConfig) -> float:
+        """Setpoint from which curtailing has an effect.
+
+        With little sun the output is far below the limit, and lowering the
+        limit in steps does nothing until it reaches the output. Start there
+        when a calibrated array with a power sensor tells where that is.
+        """
+        current = self._current_setpoints[array.name]
+        if (
+            array.calibration_confidence != CALIBRATION_CONFIDENCE_MEASURED
+            or array.w_per_unit <= 0
+        ):
+            return current
+        power_w = self._array_power_w(array)
+        if power_w is None:
+            return current
+        return clamp(power_w / array.w_per_unit, array.setpoint_min, current)
 
     # ------------------------------------------------------------------
     # Reactive battery layer
@@ -572,34 +779,66 @@ class ControlEngine:
                 actual = self._current_battery_setpoints.get(battery.name, 0.0)
             state.actuals[battery.name] = actual
 
-            soc = (
-                self.read_sensor_safe(battery.soc_sensor_entity)
-                if battery.soc_sensor_entity
-                else None
-            )
-            if battery.soc_sensor_entity and soc is None:
-                if battery.name not in self._soc_unavailable:
-                    self._soc_unavailable.add(battery.name)
-                    _LOGGER.warning(
-                        "SoC sensor %s for battery %s is unavailable — "
-                        "SoC limits are not enforced until it recovers",
-                        battery.soc_sensor_entity,
-                        battery.name,
-                    )
-            elif battery.name in self._soc_unavailable:
-                self._soc_unavailable.discard(battery.name)
-                _LOGGER.info("SoC sensor for battery %s recovered", battery.name)
-            state.charge_caps[battery.name] = (
-                0.0
-                if soc is not None and soc >= battery.max_soc
-                else battery.max_charge_w
-            )
-            state.discharge_caps[battery.name] = (
-                0.0
-                if soc is not None and soc <= battery.min_soc
-                else battery.max_discharge_w
-            )
+            (
+                state.charge_caps[battery.name],
+                state.discharge_caps[battery.name],
+            ) = self._battery_caps(battery)
         return state
+
+    def _battery_caps(self, battery: BatteryConfig) -> tuple[float, float]:
+        """Return (charge, discharge) capacity in W within the SoC limits."""
+        soc = self._battery_soc(battery)
+        return (
+            0.0 if soc is not None and soc >= battery.max_soc else battery.max_charge_w,
+            0.0
+            if soc is not None and soc <= battery.min_soc
+            else battery.max_discharge_w,
+        )
+
+    def _battery_soc(self, battery: BatteryConfig) -> float | None:
+        """Return the battery SoC in %, or None when it is not known.
+
+        While the sensor is unavailable the last known value counts, so a
+        battery that was at its limit stays protected.
+        """
+        if not battery.soc_sensor_entity:
+            return None
+        soc = self.read_sensor_safe(battery.soc_sensor_entity)
+        if soc is None:
+            last = self._last_soc.get(battery.name)
+            if battery.name not in self._soc_unavailable:
+                self._soc_unavailable.add(battery.name)
+                _LOGGER.warning(
+                    "SoC sensor %s for battery %s is unavailable — %s",
+                    battery.soc_sensor_entity,
+                    battery.name,
+                    "SoC limits are not enforced until it recovers"
+                    if last is None
+                    else f"using the last known value of {last:g} %",
+                )
+            return last
+        self._last_soc[battery.name] = soc
+        if battery.name in self._soc_unavailable:
+            self._soc_unavailable.discard(battery.name)
+            _LOGGER.info("SoC sensor for battery %s recovered", battery.name)
+        return soc
+
+    def _schedule_moved(
+        self, batteries: list[BatteryConfig], schedule_values: dict[str, float]
+    ) -> bool:
+        """Return True if a schedule asks for something else than was commanded.
+
+        A balanced grid must not keep a battery from following its schedule.
+        """
+        for battery in batteries:
+            charge_cap, discharge_cap = self._battery_caps(battery)
+            target = clamp(schedule_values[battery.name], -charge_cap, discharge_cap)
+            commanded = self._current_battery_setpoints.get(battery.name)
+            if commanded is None or abs(target - commanded) > max(
+                self._deadband_w, BATTERY_WRITE_THRESHOLD_W
+            ):
+                return True
+        return False
 
     def _load_level(self, load: LoadConfig) -> float:
         """Current load level, reading the entity when not yet initialised.
@@ -775,7 +1014,8 @@ class ControlEngine:
         active = [
             a
             for a in arrays
-            if not a.is_switch and now >= self._settling_until.get(a.name, 0.0)
+            if not a.is_switch
+            and self._settled(self._settling_until.get(a.name, 0.0), now)
         ]
         if not active or delta_w == 0:
             return delta_w
@@ -784,24 +1024,24 @@ class ControlEngine:
         # headroom is computed from the real position, not assumed setpoint_max.
         for a in active:
             if a.name not in self._current_setpoints:
-                state_str = self.entity_state(a.setpoint_entity)
-                if state_str is not None:
-                    try:
-                        self._current_setpoints[a.name] = clamp(
-                            float(state_str), a.setpoint_min, a.setpoint_max
-                        )
-                    except ValueError:
-                        self._current_setpoints[a.name] = a.setpoint_max
-                else:
-                    self._current_setpoints[a.name] = a.setpoint_max
+                known = self._array_entity_setpoint(a)
+                self._current_setpoints[a.name] = (
+                    a.setpoint_max if known is None else known
+                )
 
         # delta_w > 0: import → open PV (raise setpoint) → headroom_down
         # delta_w < 0: export → curtail PV (lower setpoint) → headroom_up
+        bases = {
+            a.name: self._current_setpoints[a.name]
+            if delta_w > 0
+            else self._curtail_base(a)
+            for a in active
+        }
         headrooms = {
             a.name: (
-                a.headroom_down_w(self._current_setpoints[a.name])
+                a.headroom_down_w(bases[a.name])
                 if delta_w > 0
-                else a.headroom_up_w(self._current_setpoints[a.name])
+                else a.headroom_up_w(bases[a.name])
             )
             for a in active
         }
@@ -822,11 +1062,11 @@ class ControlEngine:
             if delta_units > 0 and not self._can_open(array):
                 continue
 
-            current = self._current_setpoints[array.name]
+            base = bases[array.name]
             new_sp = clamp(
-                current + delta_units, array.setpoint_min, array.setpoint_max
+                round(base) + delta_units, array.setpoint_min, array.setpoint_max
             )
-            if new_sp == current:
+            if new_sp == self._current_setpoints[array.name]:
                 continue
 
             try:
@@ -834,14 +1074,14 @@ class ControlEngine:
             except Exception:
                 _LOGGER.exception("Failed to write setpoint for array %s", array.name)
                 continue
-            total_absorbed_w += (new_sp - current) * array.w_per_unit
+            total_absorbed_w += (new_sp - base) * array.w_per_unit
             self._current_setpoints[array.name] = new_sp
             settle_s = (
                 (array.settling_up_s or array.settling_time_s)
                 if delta_units > 0
                 else (array.settling_down_s or array.settling_time_s)
             )
-            self._settling_until[array.name] = now + settle_s
+            self._start_settling(self._settling_until, array.name, now, settle_s)
 
         return delta_w - total_absorbed_w
 
@@ -873,7 +1113,8 @@ class ControlEngine:
         active = [
             ld
             for ld in loads
-            if not ld.is_switch and now >= self._load_settling_until.get(ld.name, 0.0)
+            if not ld.is_switch
+            and self._settled(self._load_settling_until.get(ld.name, 0.0), now)
         ]
         if not active or delta_w == 0:
             return delta_w
@@ -881,16 +1122,12 @@ class ControlEngine:
         # Initialise setpoints from actual entity state on first encounter
         for load in active:
             if load.name not in self._current_load_setpoints:
-                state_str = self.entity_state(load.setpoint_entity)
-                if state_str is not None:
-                    try:
-                        self._current_load_setpoints[load.name] = clamp(
-                            float(state_str), load.setpoint_min, load.setpoint_max
-                        )
-                    except ValueError:
-                        self._current_load_setpoints[load.name] = load.setpoint_min
-                else:
-                    self._current_load_setpoints[load.name] = load.setpoint_min
+                value = self.read_sensor_safe(load.setpoint_entity)
+                self._current_load_setpoints[load.name] = (
+                    load.setpoint_min
+                    if value is None
+                    else clamp(value, load.setpoint_min, load.setpoint_max)
+                )
 
         remaining = delta_w
 
@@ -932,7 +1169,9 @@ class ControlEngine:
                     _LOGGER.exception("Failed to write setpoint for load %s", load.name)
                     continue
                 self._current_load_setpoints[load.name] = new_sp
-                self._load_settling_until[load.name] = now + load.settling_time_s
+                self._start_settling(
+                    self._load_settling_until, load.name, now, load.settling_time_s
+                )
                 remaining += actual_w
         else:
             # Importing deficit → decrease loads, lowest priority (highest number) first
@@ -963,7 +1202,9 @@ class ControlEngine:
                     _LOGGER.exception("Failed to write setpoint for load %s", load.name)
                     continue
                 self._current_load_setpoints[load.name] = new_sp
-                self._load_settling_until[load.name] = now + load.settling_time_s
+                self._start_settling(
+                    self._load_settling_until, load.name, now, load.settling_time_s
+                )
                 remaining -= actual_w
 
         return remaining
@@ -1032,14 +1273,10 @@ class ControlEngine:
                 continue
 
             if array.name not in self._current_setpoints:
-                state_str = self.entity_state(array.setpoint_entity)
-                if state_str is not None:
-                    initial = (
-                        array.setpoint_max if state_str == "on" else array.setpoint_min
-                    )
-                else:
-                    initial = array.setpoint_min
-                self._current_setpoints[array.name] = initial
+                known = self._array_entity_setpoint(array)
+                self._current_setpoints[array.name] = (
+                    array.setpoint_min if known is None else known
+                )
             current = self._current_setpoints[array.name]
             is_on = current > array.setpoint_min
 
@@ -1063,43 +1300,6 @@ class ControlEngine:
 
         return residual
 
-    def _battery_soc(self, battery: BatteryConfig) -> float | None:
-        """Return the battery SoC in %, or None when no sensor is configured."""
-        if not battery.soc_sensor_entity:
-            return None
-        return self.read_sensor_safe(battery.soc_sensor_entity)
-
-    async def _write_array_if_changed(self, array: ArrayConfig, target: float) -> bool:
-        """Write an array setpoint only when the entity does not match yet.
-
-        Comparing against the actual entity state (not our recorded value)
-        keeps the maximize modes enforcing their position against external
-        changes without re-writing every 5 s cycle.
-        """
-        if array.is_switch:
-            desired = "on" if target > array.setpoint_min else "off"
-            if self.entity_state(array.setpoint_entity) == desired:
-                return True
-        else:
-            current = self.read_sensor_safe(array.setpoint_entity)
-            if current is not None and abs(current - target) < 1.0:
-                return True
-        await self._actuators.write_setpoint(array, target)
-        return True
-
-    async def _write_numeric_if_changed(self, entity_id: str, target: float) -> None:
-        """Write a numeric entity only when its state does not match yet."""
-        current = self.read_sensor_safe(entity_id)
-        if current is not None and abs(current - target) < BATTERY_WRITE_THRESHOLD_W:
-            return
-        await self._actuators.write_numeric_entity(entity_id, target)
-
-    async def _write_switch_if_changed(self, entity_id: str, turn_on: bool) -> None:
-        """Write a switch entity only when its state does not match yet."""
-        if self.entity_state(entity_id) == ("on" if turn_on else "off"):
-            return
-        await self._actuators.write_switch_entity(entity_id, turn_on)
-
     async def _set_maximize_export(
         self,
         arrays: list[ArrayConfig],
@@ -1115,7 +1315,7 @@ class ControlEngine:
         for array in arrays:
             new_sp = array.setpoint_max
             try:
-                await self._write_array_if_changed(array, new_sp)
+                await self._actuators.ensure_setpoint(array, new_sp)
             except Exception:
                 _LOGGER.exception(
                     "Failed to set array %s to max for maximize_export", array.name
@@ -1125,10 +1325,10 @@ class ControlEngine:
         for load in loads:
             try:
                 if load.is_switch:
-                    await self._write_switch_if_changed(load.setpoint_entity, False)
+                    await self._actuators.ensure_switch(load.setpoint_entity, False)
                     self._current_load_setpoints[load.name] = 0.0
                 else:
-                    await self._write_numeric_if_changed(
+                    await self._actuators.ensure_numeric(
                         load.setpoint_entity, load.setpoint_min
                     )
                     self._current_load_setpoints[load.name] = load.setpoint_min
@@ -1137,14 +1337,9 @@ class ControlEngine:
                     "Failed to set load %s to min for maximize_export", load.name
                 )
         for battery in batteries:
-            soc = self._battery_soc(battery)
-            target = (
-                0.0
-                if soc is not None and soc <= battery.min_soc
-                else battery.max_discharge_w
-            )
+            target = self._battery_caps(battery)[1]
             try:
-                await self._write_numeric_if_changed(battery.setpoint_entity, target)
+                await self._actuators.ensure_numeric(battery.setpoint_entity, target)
             except Exception:
                 _LOGGER.exception(
                     "Failed to set battery %s to discharge for maximize_export",
@@ -1168,7 +1363,7 @@ class ControlEngine:
         for array in arrays:
             new_sp = array.setpoint_min
             try:
-                await self._write_array_if_changed(array, new_sp)
+                await self._actuators.ensure_setpoint(array, new_sp)
             except Exception:
                 _LOGGER.exception(
                     "Failed to set array %s to min for maximize_import", array.name
@@ -1178,10 +1373,10 @@ class ControlEngine:
         for load in loads:
             try:
                 if load.is_switch:
-                    await self._write_switch_if_changed(load.setpoint_entity, True)
+                    await self._actuators.ensure_switch(load.setpoint_entity, True)
                     self._current_load_setpoints[load.name] = 1.0
                 else:
-                    await self._write_numeric_if_changed(
+                    await self._actuators.ensure_numeric(
                         load.setpoint_entity, load.setpoint_max
                     )
                     self._current_load_setpoints[load.name] = load.setpoint_max
@@ -1190,14 +1385,9 @@ class ControlEngine:
                     "Failed to set load %s to max for maximize_import", load.name
                 )
         for battery in batteries:
-            soc = self._battery_soc(battery)
-            target = (
-                0.0
-                if soc is not None and soc >= battery.max_soc
-                else -battery.max_charge_w
-            )
+            target = -self._battery_caps(battery)[0]
             try:
-                await self._write_numeric_if_changed(battery.setpoint_entity, target)
+                await self._actuators.ensure_numeric(battery.setpoint_entity, target)
             except Exception:
                 _LOGGER.exception(
                     "Failed to set battery %s to charge for maximize_import",
@@ -1205,20 +1395,3 @@ class ControlEngine:
                 )
                 continue
             self._current_battery_setpoints[battery.name] = target
-
-    async def _enter_load_safe_state(self, loads: list[LoadConfig]) -> None:
-        """Move all loads to a neutral fail-safe state (minimum setpoint / off)."""
-        for load in loads:
-            try:
-                if load.is_switch:
-                    await self._actuators.write_switch_entity(
-                        load.setpoint_entity, False
-                    )
-                    self._current_load_setpoints[load.name] = 0.0
-                else:
-                    await self._actuators.write_numeric_entity(
-                        load.setpoint_entity, load.setpoint_min
-                    )
-                    self._current_load_setpoints[load.name] = load.setpoint_min
-            except Exception:
-                _LOGGER.exception("Failed to set load %s to safe state", load.name)

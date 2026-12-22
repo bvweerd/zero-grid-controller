@@ -31,6 +31,7 @@ from .const import (
     CONF_FAILSAFE_MODE,
     CONF_GRID_EXPORT_SENSORS,
     CONF_GRID_IMPORT_SENSORS,
+    CONF_GRID_TIMEOUT_S,
     CONF_LOAD_ABSOLUTE_MIN_W,
     CONF_LOAD_NAME,
     CONF_LOAD_POWER_W,
@@ -56,6 +57,7 @@ from .const import (
     DEFAULT_DEADBAND_W,
     DEFAULT_EWM_ALPHA,
     DEFAULT_FAILSAFE_MODE,
+    DEFAULT_GRID_TIMEOUT_S,
     DEFAULT_LOAD_DEBOUNCE_S,
     DEFAULT_LOAD_PRIORITY,
     DEFAULT_SETPOINT_MAX,
@@ -121,6 +123,19 @@ def _main_schema(defaults: dict[str, Any]) -> vol.Schema:
                 CONF_EWM_ALPHA,
                 default=defaults.get(CONF_EWM_ALPHA, DEFAULT_EWM_ALPHA),
             ): selector({"number": {"min": 0.05, "max": 1.0, "step": 0.05}}),
+            vol.Optional(
+                CONF_GRID_TIMEOUT_S,
+                default=defaults.get(CONF_GRID_TIMEOUT_S, DEFAULT_GRID_TIMEOUT_S),
+            ): selector(
+                {
+                    "number": {
+                        "min": 0,
+                        "max": 3600,
+                        "step": 10,
+                        "unit_of_measurement": "s",
+                    }
+                }
+            ),
             vol.Optional(
                 CONF_AGGRESSIVENESS,
                 default=defaults.get(CONF_AGGRESSIVENESS, DEFAULT_AGGRESSIVENESS),

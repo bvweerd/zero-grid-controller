@@ -12,14 +12,16 @@
           "ewm_alpha": "EWM filter alpha",
           "aggressiveness": "Control aggressiveness",
           "control_mode": "Control mode",
-          "failsafe_mode": "Failsafe behaviour"
+          "failsafe_mode": "Failsafe behaviour",
+          "grid_timeout_s": "Grid meter timeout (s)"
         },
         "data_description": {
           "deadband_w": "Grid error below this value is ignored. Prevents unnecessary setpoint changes when already close to zero.",
           "ewm_alpha": "Smoothing factor for the grid signal (0.05 = heavy smoothing, 1.0 = no filter).",
           "aggressiveness": "Controls how aggressively PID gains are set after calibration.",
           "control_mode": "zero_grid: prevent both import and export. zero_import: allow export, prevent import. zero_export: allow import, prevent export. maximize_export: PV max, loads off. maximize_import: PV off, loads max.",
-          "failsafe_mode": "What the controller does with PV limits when grid sensors are unavailable or the controller is disabled. Maximize = PV to full output (self-consumption setups). Curtail = PV to minimum (zero-export requirements)."
+          "failsafe_mode": "What the controller does with PV limits when grid sensors are unavailable or the controller is disabled. Maximize = PV to full output (self-consumption setups). Curtail = PV to minimum (zero-export requirements).",
+          "grid_timeout_s": "Without a new reading for this long the grid meter counts as unavailable and the failsafe behaviour applies. 0 turns this check off. Raise it for a meter that only reports changes and can stay constant for minutes."
         }
       }
     },
@@ -231,14 +233,16 @@
           "ewm_alpha": "EWM filter alpha",
           "aggressiveness": "Control aggressiveness",
           "control_mode": "Control mode",
-          "failsafe_mode": "Failsafe behaviour"
+          "failsafe_mode": "Failsafe behaviour",
+          "grid_timeout_s": "Grid meter timeout (s)"
         },
         "data_description": {
           "deadband_w": "Grid error below this value is ignored. Prevents unnecessary setpoint changes when already close to zero.",
           "ewm_alpha": "Smoothing factor for the grid signal (0.05 = heavy smoothing, 1.0 = no filter).",
           "aggressiveness": "Controls how aggressively PID gains are set after calibration.",
           "control_mode": "zero_grid: prevent both import and export. zero_import: allow export, prevent import. zero_export: allow import, prevent export. maximize_export: PV max, loads off. maximize_import: PV off, loads max.",
-          "failsafe_mode": "What the controller does with PV limits when grid sensors are unavailable or the controller is disabled. Maximize = PV to full output (self-consumption setups). Curtail = PV to minimum (zero-export requirements)."
+          "failsafe_mode": "What the controller does with PV limits when grid sensors are unavailable or the controller is disabled. Maximize = PV to full output (self-consumption setups). Curtail = PV to minimum (zero-export requirements).",
+          "grid_timeout_s": "Without a new reading for this long the grid meter counts as unavailable and the failsafe behaviour applies. 0 turns this check off. Raise it for a meter that only reports changes and can stay constant for minutes."
         }
       }
     }
@@ -355,7 +359,7 @@
   "issues": {
     "grid_sensor_unavailable": {
       "title": "Grid sensor unavailable",
-      "description": "The configured grid power sensor(s) are unavailable. Zero Grid Controller cannot measure grid power and has entered safe state. Check that your grid sensors are online and reporting valid states."
+      "description": "The configured grid power sensor(s) are unavailable or have stopped reporting. Zero Grid Controller cannot measure grid power and has entered safe state. Check that your grid sensors are online and reporting valid states."
     }
   },
   "exceptions": {

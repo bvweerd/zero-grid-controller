@@ -129,11 +129,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     _LOGGER.info("Unloading Zero Grid Controller entry %s", entry.entry_id)
-    if entry.runtime_data is not None:
-        entry.runtime_data.coordinator.abort_calibration()
+    coordinator: ZeroGridCoordinator | None = (
+        entry.runtime_data.coordinator if entry.runtime_data is not None else None
+    )
+    if coordinator is not None:
+        await coordinator.async_stop_calibration()
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         entry.runtime_data = None
+        # A reload comes back within seconds and keeps the setpoints; an entry
+        # that is being disabled leaves nobody to steer the actuators.
+        if coordinator is not None and entry.disabled_by is not None:
+            await coordinator.async_release_actuators()
         # Remove domain services when the last entry is unloaded.
         remaining = [
             e
@@ -144,6 +151,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, SERVICE_RESET_PID)
             hass.services.async_remove(DOMAIN, SERVICE_RECALIBRATE)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Leave the actuators in their safe state when the entry is removed."""
+    if entry.disabled_by is None:
+        await ZeroGridCoordinator(hass, entry).async_release_actuators()
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:

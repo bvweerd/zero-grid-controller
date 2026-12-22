@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .const import (
+    CALIBRATION_CONFIDENCE_ESTIMATED,
+    CALIBRATION_CONFIDENCE_MEASURED,
     CONF_ARRAY_NAME,
     CONF_CALIBRATION_CONFIDENCE,
     CONF_DERIVED_MAX_POWER_W,
@@ -30,8 +32,10 @@ from .const import (
     DEFAULT_SWITCH_OFF_THRESHOLD_W,
     DEFAULT_SWITCH_ON_THRESHOLD_W,
     DEFAULT_W_PER_UNIT,
+    DEFAULT_W_PER_UNIT_WATT,
     OUTPUT_TYPE_PERCENT,
     OUTPUT_TYPE_SWITCH,
+    OUTPUT_TYPE_WATT,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,14 +94,28 @@ def array_config_from_subentry(
     subentry_id: str, data: Mapping[str, Any]
 ) -> ArrayConfig:
     """Build an ArrayConfig from a subentry data dict."""
+    output_type = data.get(CONF_OUTPUT_TYPE, OUTPUT_TYPE_PERCENT)
+    confidence = data.get(CONF_CALIBRATION_CONFIDENCE, CALIBRATION_CONFIDENCE_ESTIMATED)
+    setpoint_min = float(data.get(CONF_SETPOINT_MIN, DEFAULT_SETPOINT_MIN))
+    setpoint_max = float(data.get(CONF_SETPOINT_MAX, DEFAULT_SETPOINT_MAX))
+    w_per_unit = float(data.get(CONF_W_PER_UNIT, DEFAULT_W_PER_UNIT))
+    if output_type == OUTPUT_TYPE_WATT and (
+        confidence != CALIBRATION_CONFIDENCE_MEASURED
+    ):
+        # The config flow stores the percentage default for every type.
+        w_per_unit = DEFAULT_W_PER_UNIT_WATT
+    if output_type == OUTPUT_TYPE_SWITCH:
+        # Off is setpoint_min and on is setpoint_max; a range left over from a
+        # numeric configuration must not turn "off" into a positive value.
+        setpoint_min, setpoint_max = DEFAULT_SETPOINT_MIN, DEFAULT_SETPOINT_MAX
     return ArrayConfig(
         name=data.get(CONF_ARRAY_NAME, subentry_id),
-        output_type=data.get(CONF_OUTPUT_TYPE, OUTPUT_TYPE_PERCENT),
+        output_type=output_type,
         setpoint_entity=data[CONF_SETPOINT_ENTITY],
-        w_per_unit=float(data.get(CONF_W_PER_UNIT, DEFAULT_W_PER_UNIT)),
-        calibration_confidence=data.get(CONF_CALIBRATION_CONFIDENCE, "estimated"),
-        setpoint_min=float(data.get(CONF_SETPOINT_MIN, DEFAULT_SETPOINT_MIN)),
-        setpoint_max=float(data.get(CONF_SETPOINT_MAX, DEFAULT_SETPOINT_MAX)),
+        w_per_unit=w_per_unit,
+        calibration_confidence=confidence,
+        setpoint_min=setpoint_min,
+        setpoint_max=setpoint_max,
         settling_time_s=int(data.get(CONF_SETTLING_TIME_S, DEFAULT_SETTLING_TIME_S)),
         power_sensor_entity=data.get(CONF_POWER_SENSOR_ENTITY),
         derived_max_power_w=(

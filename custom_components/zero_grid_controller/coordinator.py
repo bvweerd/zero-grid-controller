@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from homeassistant.core import HomeAssistant
 if TYPE_CHECKING:
     from .sensor import ZGCCalibrationProgressSensor
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .actuator_manager import ActuatorManager
 from .array import array_config_from_subentry
@@ -33,6 +35,7 @@ from .const import (
     CONF_FAILSAFE_MODE,
     CONF_GRID_EXPORT_SENSORS,
     CONF_GRID_IMPORT_SENSORS,
+    CONF_GRID_TIMEOUT_S,
     CONF_KD,
     CONF_KI,
     CONF_KP,
@@ -47,19 +50,21 @@ from .const import (
     DEFAULT_DEADBAND_W,
     DEFAULT_EWM_ALPHA,
     DEFAULT_FAILSAFE_MODE,
+    DEFAULT_GRID_TIMEOUT_S,
     DEFAULT_KD,
     DEFAULT_KI,
     DEFAULT_OUTPUT_MAX_W,
     DOMAIN,
     GRID_UNAVAILABLE_TOLERANCE_CYCLES,
     LOAD_SUBENTRY_TYPE,
+    SERVICE_CALL_TIMEOUT_S,
     ControllerMode,
 )
 from .control_engine import ControlCycleResult, ControlEngine
 from .load import load_config_from_subentry
 from .pid import PIDController
 from .repairs import dismiss_grid_sensor_unavailable, raise_grid_sensor_unavailable
-from .utils import power_unit_factor
+from .utils import available_state, last_reported, read_number, read_power_w
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -95,6 +100,7 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
         self._entry = entry
         self._actuators = ActuatorManager(hass)
         self._calibrator: ArrayCalibrator | None = None
+        self._calibration_task: asyncio.Task[object] | None = None
         self._grid_sensor_unavailable: bool = False
         self._grid_unavail_count: int = 0
         # Set by sensor.py after entity registration
@@ -187,6 +193,9 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
             self._mode = ControllerMode.ZERO_GRID
 
         self._failsafe_mode: str = data.get(CONF_FAILSAFE_MODE, DEFAULT_FAILSAFE_MODE)
+        self._grid_timeout_s = float(
+            data.get(CONF_GRID_TIMEOUT_S, DEFAULT_GRID_TIMEOUT_S)
+        )
         self._import_sensors: list[str] = data.get(CONF_GRID_IMPORT_SENSORS, [])
         self._export_sensors: list[str] = data.get(CONF_GRID_EXPORT_SENSORS, [])
 
@@ -252,6 +261,7 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
             on_array_done=self._on_calibration_array_done,
             read_grid=self._read_grid,
         )
+        self._calibration_task = asyncio.current_task()
         try:
             results = await self._calibrator.run()
         except Exception:
@@ -260,8 +270,9 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
             raise
         finally:
             self._calibrator = None
+            self._calibration_task = None
 
-        all_ok = all(r.success for r in results)
+        all_ok = bool(results) and all(r.success for r in results)
         if _sensor is not None:
             _sensor.set_status("done" if all_ok else "failed")
 
@@ -276,6 +287,19 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
         """Abort a running calibration."""
         if self._calibrator:
             self._calibrator.abort()
+
+    async def async_stop_calibration(self) -> None:
+        """Cancel a running calibration and wait until it restored its setpoint."""
+        self.abort_calibration()
+        task = self._calibration_task
+        if task is None or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.wait({task}, timeout=2 * SERVICE_CALL_TIMEOUT_S)
+
+    async def async_release_actuators(self) -> None:
+        """Leave every actuator in its safe state; nothing will steer it any more."""
+        await self._engine.enter_safe_state(self.arrays, self.batteries, self.loads)
 
     # ------------------------------------------------------------------
     # Update loop
@@ -304,7 +328,12 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
                 if not self._grid_sensor_unavailable:
                     self._grid_sensor_unavailable = True
                     raise_grid_sensor_unavailable(self.hass)
-                _LOGGER.warning("Grid sensor(s) unavailable, entering safe state")
+                    _LOGGER.warning(
+                        "Grid sensor(s) unavailable or no longer reporting, "
+                        "entering safe state"
+                    )
+                # Calibration would keep writing setpoints over the safe state.
+                self.abort_calibration()
             else:
                 self._grid_unavail_count = 0
                 if self._grid_sensor_unavailable:
@@ -318,6 +347,7 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
                 loads=self.loads,
                 enabled=self._enabled,
                 calibrating=self._calibrator is not None,
+                grid_age_s=self.grid_report_age_s(),
             )
         except Exception as err:
             raise UpdateFailed(
@@ -365,46 +395,50 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
 
     def read_sensor_safe(self, entity_id: str) -> float | None:
         """Read a sensor state as float, returning None on unavailable/non-numeric."""
-        state = self.hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return None
-        try:
-            return float(state.state)
-        except ValueError:
-            return None
+        return read_number(self.hass, entity_id)
 
     def read_power_w(self, entity_id: str) -> float | None:
         """Read a power sensor in Watts, converting kW/MW/mW units."""
-        state = self.hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return None
-        try:
-            value = float(state.state)
-        except ValueError:
-            return None
-        attributes = getattr(state, "attributes", None) or {}
-        return value * power_unit_factor(attributes.get("unit_of_measurement"))
+        return read_power_w(self.hass, entity_id)
 
     def entity_state(self, entity_id: str) -> str | None:
         """Return entity state string, or None if missing/unavailable/unknown."""
-        state = self.hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return None
-        return str(state.state)
+        state = available_state(self.hass, entity_id)
+        return None if state is None else str(state.state)
+
+    def grid_report_age_s(self) -> float:
+        """Seconds since any grid sensor last reported a value, changed or not.
+
+        The newest report counts: with separate import and export sensors one
+        of the two can sit at 0 W for hours while the meter is alive.
+        """
+        reports = [
+            report
+            for entity_id in (*self._import_sensors, *self._export_sensors)
+            if (report := last_reported(self.hass, entity_id)) is not None
+        ]
+        if not reports:
+            return 0.0
+        return max(0.0, (dt_util.utcnow() - max(reports)).total_seconds())
 
     async def _read_grid(self) -> float | None:
-        """Read and sum grid import/export sensors (in W). None on failure."""
+        """Read and sum grid import/export sensors (in W).
+
+        None when a sensor is unavailable or when the meter stopped reporting:
+        steering on a frozen value winds the actuators to one of their limits.
+        """
+        if 0 < self._grid_timeout_s < self.grid_report_age_s():
+            return None
         total = 0.0
-        for entity_id in self._import_sensors:
-            val = self.read_power_w(entity_id)
-            if val is None:
-                return None
-            total += val
-        for entity_id in self._export_sensors:
-            val = self.read_power_w(entity_id)
-            if val is None:
-                return None
-            total -= val
+        for sign, entity_ids in (
+            (1.0, self._import_sensors),
+            (-1.0, self._export_sensors),
+        ):
+            for entity_id in entity_ids:
+                val = self.read_power_w(entity_id)
+                if val is None:
+                    return None
+                total += sign * val
         return total
 
     # ------------------------------------------------------------------
