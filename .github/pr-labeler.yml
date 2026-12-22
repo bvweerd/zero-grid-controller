@@ -1,7 +1,3 @@
-bug:
-  - changed-files:
-    - any-glob-to-any-file: []  # no file-based bug detection; use issue labels or manual
-
 enhancement:
   - changed-files:
     - any-glob-to-any-file:
@@ -20,4 +16,5 @@ dependencies:
     - any-glob-to-any-file:
       - requirements*.txt
       - custom_components/zero_grid_controller/manifest.json
-      - setup.cfg
+      - package.json
+      - .github/workflows/**

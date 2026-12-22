@@ -6,6 +6,9 @@ __pycache__/
 dist/
 build/
 .mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
 
 # Developer-local artifacts
 diagnostics.json

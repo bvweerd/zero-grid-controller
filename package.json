@@ -3,19 +3,6 @@
   "description": "Unit tests for the Zero Grid Controller diagnostics analyzer",
   "private": true,
   "scripts": {
-    "test": "jest --coverage"
-  },
-  "devDependencies": {
-    "jest": "^29.7.0"
-  },
-  "jest": {
-    "testEnvironment": "node",
-    "testMatch": [
-      "**/docs/__tests__/**/*.test.js"
-    ],
-    "coverageDirectory": "coverage-js",
-    "collectCoverageFrom": [
-      "docs/analyzer.js"
-    ]
+    "test": "node --test \"docs/__tests__/*.test.js\""
   }
 }

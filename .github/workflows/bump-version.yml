@@ -18,18 +18,18 @@ jobs:
     name: Bump ${{ inputs.bump }} version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Install bump-my-version
-        run: pip install bump-my-version
+        run: pip install bump-my-version==1.8.8
 
       - name: Configure git
         run: |
@@ -37,7 +37,9 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Bump version
-        run: bump-my-version bump ${{ inputs.bump }}
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: bump-my-version bump "$BUMP"
 
       - name: Push commit and tag
         run: git push --follow-tags
