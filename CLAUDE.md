@@ -1,43 +1,38 @@
 # Zero Grid Controller
-Home Assistant custom integration that keeps net grid power at 0 W by auto-controlling PV inverter output limits via a self-tuning PID controller.
+
+Home Assistant custom integration that steers PV inverter limits, loads and batteries to keep grid power at 0 W. Behaviour and settings: [README.md](README.md). It controls real inverters: a wrong or missing write costs money or causes export.
 
 ## Commands
-- Tests: `python -m pytest tests/ -v`
-- Lint: `python -m ruff check custom_components/ tests/`
-- Type check: `python -m mypy custom_components/`
-- Install deps: `pip install -r requirements_test.txt` (if present) or `pip install pytest-homeassistant-custom-component`
 
-## Structure
-- `custom_components/zero_grid_controller/` — integration code
-- `tests/` — pytest tests (asyncio_mode=auto)
-- `manifest.json` — domain=`zero_grid_controller`, version=`0.1.0`
-- `hacs.json` — HACS metadata
+```bash
+pip install -r requirements.txt
+# Again with Home Assistant's own constraints, or its imports break on newer packages
+pip install -r requirements.txt -c "$(python -c "import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / 'package_constraints.txt')")"
+python -m pytest tests/
+python -m ruff check . && python -m ruff format --check .
+python -m mypy custom_components/      # strict
+npm test                               # docs/analyzer.js, no install needed
+```
 
-## Key modules
-- `coordinator.py` — `DataUpdateCoordinator` subclass, runs every 5 s; HA lifecycle glue only
-- `control_engine.py` — stateful pure control logic (PID, EWM, distribution, hysteresis); no HA imports
-- `sensor_reader.py` — `SensorReader` protocol for decoupled HA state access
-- `pid.py` — discrete PID with anti-windup and per-cycle integrator freeze
-- `calibrator.py` — async step-response calibration
-- `config_flow.py` — wizard + options + array/battery/load subentry flows
-- `array.py` — `ArrayConfig` dataclass (one per PV array subentry)
-- `battery.py` — `BatteryConfig` dataclass (one per battery subentry)
-- `load.py` — `LoadConfig` dataclass (one per controllable load subentry)
+Tests need Linux or WSL. CI runs them on the current and the oldest supported Home Assistant (`homeassistant` in `hacs.json`).
 
-## HA conventions
-- Use `async def` for all platform setup and I/O operations
-- `_LOGGER = logging.getLogger(__name__)` in every module
-- Config entries via `config_flow.py`; sub-entries via `sub_entries=true`
-- Type hints required on all public functions (mypy strict)
-- Ruff: line-length=88, rules E/F/W/I/UP/B/C4/SIM, E501 ignored
+## Design
 
-## Test conventions
-- Framework: `pytest-homeassistant-custom-component`
-- Use `hass` fixture for `HomeAssistant` instance
-- Use `MockConfigEntry` from `pytest_homeassistant_custom_component.common`
-- Add `auto_enable_custom_integrations` autouse fixture per test module
+- `coordinator.py` is the Home Assistant glue, one cycle every 5 s. `ControlEngine` in `control_engine.py` decides, in layers: `engine_arrays.py`, `engine_loads.py` and `engine_batteries.py` on top of `engine_state.py`. It reads states, but never touches the config entry.
+- The options hold the global settings and PID gains; each array, battery and load is a config subentry.
+- Setpoints and settling locks are kept **by name**, so names must be unique per type and a rename needs a full reload.
 
-## Compaction: always preserve
-- List of modified files
-- Test error messages and tracebacks
-- Current domain name and version
+## Invariants
+
+- Signs: grid positive = import; battery negative = charging. The PID output is positive to open PV or lower loads.
+- The PID is incremental: its output is a change in W per cycle, not a level. An actuator is locked until a grid reading taken after its change has settled; acting earlier corrects the same error twice and oscillates.
+- Every actuator write goes through `ActuatorManager`, which has a timeout and raises on failure. Store a setpoint only after its write succeeded.
+- Read states through `utils.py`: it rejects unavailable, NaN and infinite values and converts kW. Never treat a missing reading as 0.
+- An unavailable or silent grid meter, or a disabled controller, ends in the failsafe state.
+- `strings.json`, `translations/en.json` and `translations/nl.json` have the same keys (tested).
+
+## Conventions
+
+- All public functions have type hints; no blocking I/O in async code.
+- A fix in the control loop comes with a test in `tests/test_control_safety.py` or a closed-loop simulation like `tests/test_battery_closed_loop.py`.
+- Branch from `dev`; pull requests go to `dev`.
