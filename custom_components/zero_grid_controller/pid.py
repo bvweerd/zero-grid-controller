@@ -8,8 +8,9 @@ from .const import CONTROL_DT_MIN
 class PIDController:
     """Discrete PID controller with conditional anti-windup.
 
-    Positive output = open limit   (grid_w was negative = exporting too much).
-    Negative output = tighten limit (grid_w was positive = importing from grid).
+    The engine passes the negated grid residual as measurement, so a positive
+    output means importing (open PV, reduce loads) and a negative output means
+    exporting (increase loads, curtail PV).
     """
 
     def __init__(
@@ -31,6 +32,7 @@ class PIDController:
         self._integral: float = 0.0
         self._prev_error: float | None = None
         self._freeze: bool = False
+        self._allow_unwind: bool = False
 
         # Last computed components for diagnostics
         self._p: float = 0.0
@@ -73,7 +75,10 @@ class PIDController:
             error < 0 and output_pi_only < 0
         )
 
-        if not self._freeze and not (at_limit and pushing_into_limit):
+        frozen = self._freeze and not (
+            self._allow_unwind and error * self._integral < 0
+        )
+        if not frozen and not (at_limit and pushing_into_limit):
             self._integral += error * dt
             # Hard clamp: prevent integral from growing beyond what ki can
             # contribute to reach the output limits (belt-and-suspenders guard).
@@ -83,20 +88,23 @@ class PIDController:
                     self._integral = integral_max
                 elif self._integral < -integral_max:
                     self._integral = -integral_max
-        self._freeze = False  # reset per-cycle freeze flag
+        self._freeze = False  # reset per-cycle freeze flags
+        self._allow_unwind = False
 
         self._i = self._ki * self._integral
 
         output = self._p + self._i + self._d
         return self._clamp(output)
 
-    def freeze_integrator(self) -> None:
+    def freeze_integrator(self, allow_unwind: bool = False) -> None:
         """Freeze the I-term for the next compute() cycle.
 
         Call this when we cannot attribute grid changes to our own action
-        (cloud shadow, battery clipping, inside deadband).
+        (cloud shadow, battery clipping, inside deadband). With *allow_unwind*
+        an integral that opposes the error may still shrink.
         """
         self._freeze = True
+        self._allow_unwind = allow_unwind
 
     def reset(self) -> None:
         """Reset I-term and derivative history.

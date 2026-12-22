@@ -22,6 +22,7 @@ async def async_get_config_entry_diagnostics(
         "grid_raw_w": result.grid_raw_w if result else None,
         "grid_filtered_w": result.grid_filtered_w if result else None,
         "pid_output_w": result.pid_output_w if result else None,
+        "grid_report_age_s": round(coordinator.grid_report_age_s(), 1),
         "setpoints": dict(result.setpoints) if result else {},
         "battery_setpoints": dict(result.battery_setpoints) if result else {},
         "pid": {
@@ -72,6 +73,8 @@ async def async_get_config_entry_diagnostics(
         "load_setpoints": dict(result.load_setpoints) if result else {},
         "config": {
             "deadband_w": coordinator._deadband_w,
+            "grid_timeout_s": coordinator._grid_timeout_s,
+            "failsafe_mode": coordinator._failsafe_mode,
             "ewm_alpha": coordinator._ewm_alpha,
             "aggressiveness": coordinator._aggressiveness,
             "controller_enabled": coordinator._enabled,

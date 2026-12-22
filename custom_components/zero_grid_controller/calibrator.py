@@ -27,13 +27,17 @@ from .const import (
     CONTROL_INTERVAL_S,
 )
 from .sensor_reader import SensorReader
-from .utils import power_unit_factor
+from .utils import read_power_w
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class _GridLimitExceeded(Exception):
     """Grid power exceeded the calibration safety limit."""
+
+
+class _Aborted(Exception):
+    """abort() was called."""
 
 
 class _SetpointWriteFailed(Exception):
@@ -54,6 +58,17 @@ class CalibrationResult:
     settling_down_s: int | None = None
     settling_up_s: int | None = None
     message: str = ""
+
+
+def _with_margin(settling_s: float) -> int:
+    """Settling time with a 50 % margin, within the calibration limits.
+
+    The margin keeps the controller from re-commanding before the inverter has
+    settled on cold or cloudy days, when it responds slower than it did here.
+    The upper limit matters with a slowly polled power sensor: three readings
+    then take minutes although the inverter itself settled long before.
+    """
+    return int(max(CALIB_SETTLING_MIN_S, min(CALIB_SETTLING_MAX_S, settling_s * 1.5)))
 
 
 WriteSetpointFn = Callable[[ArrayConfig, float], Awaitable[None]]
@@ -86,7 +101,7 @@ class ArrayCalibrator:
         self._abort = False
 
     def abort(self) -> None:
-        """Signal the calibration to stop after the current array."""
+        """Stop at the next sample and restore the array's setpoint."""
         self._abort = True
 
     async def run(self) -> list[CalibrationResult]:
@@ -159,6 +174,8 @@ class ArrayCalibrator:
                 array,
                 f"Aborted: |grid| exceeded {CALIB_MAX_GRID_W:.0f} W during calibration",
             )
+        except _Aborted:
+            return self._failed(array, "Calibration was aborted")
         except _SetpointWriteFailed as err:
             return self._failed(array, f"Could not write setpoint: {err}")
         finally:
@@ -184,16 +201,7 @@ class ArrayCalibrator:
                 f"Derived max power implausible: {derived_max_power_w:.0f} W",
             )
 
-        # Add 50 % safety margin so the controller doesn't re-command before
-        # the inverter has fully settled, even on cloudy or cold days when the
-        # response is slower than during the calibration run.
-        raw_settling = max(settle_30_down, settle_20, settle_30_up)
-        settling_time_s = int(
-            max(
-                CALIB_SETTLING_MIN_S,
-                min(CALIB_SETTLING_MAX_S, raw_settling * 1.5),
-            )
-        )
+        settling_time_s = _with_margin(max(settle_30_down, settle_20, settle_30_up))
         return CalibrationResult(
             array_name=array.name,
             success=True,
@@ -202,8 +210,8 @@ class ArrayCalibrator:
             kp=0.0,
             ki=0.0,
             derived_max_power_w=round(derived_max_power_w, 3),
-            settling_down_s=int(settle_20 * 1.5),
-            settling_up_s=int(settle_30_up * 1.5),
+            settling_down_s=_with_margin(settle_20),
+            settling_up_s=_with_margin(settle_30_up),
         )
 
     async def _step(
@@ -248,6 +256,8 @@ class ArrayCalibrator:
         while elapsed < CALIB_MAX_TIME_S:
             await asyncio.sleep(CONTROL_INTERVAL_S)
             elapsed += CONTROL_INTERVAL_S
+            if self._abort:
+                raise _Aborted
 
             if self._read_grid is not None:
                 grid = await self._read_grid()
@@ -296,15 +306,7 @@ class ArrayCalibrator:
             return None
         if self._sensor_reader is not None:
             return self._sensor_reader.read_power_w(entity_id)
-        state = self._hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return None
-        try:
-            value = float(state.state)
-        except ValueError:
-            return None
-        attributes = getattr(state, "attributes", None) or {}
-        return value * power_unit_factor(attributes.get("unit_of_measurement"))
+        return read_power_w(self._hass, entity_id)
 
     def _compute_global_gains(
         self, results: list[CalibrationResult]
