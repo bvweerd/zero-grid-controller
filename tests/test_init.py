@@ -11,6 +11,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.zero_grid_controller import (
     _async_update_listener,
+    _layout,
     _register_services,
     async_remove_config_entry_device,
     async_setup,
@@ -192,12 +193,7 @@ async def test_update_listener_reloads_or_refreshes_runtime(hass):
     entry.add_to_hass(hass)
 
     # Subentry IDs match known devices → lightweight coordinator reload.
-    runtime_data = SimpleNamespace(
-        coordinator=MagicMock(),
-        array_devices={"array-1": object()},
-        battery_devices={"battery-1": object()},
-        load_devices={},
-    )
+    runtime_data = SimpleNamespace(coordinator=MagicMock(), layout=_layout(entry))
     entry.runtime_data = runtime_data
     await _async_update_listener(hass, entry)
     runtime_data.coordinator.reload_config.assert_called_once()
@@ -218,9 +214,7 @@ async def test_update_listener_full_reload_on_subentry_change(hass):
     # Known devices don't match current subentries → full reload required.
     runtime_data = SimpleNamespace(
         coordinator=MagicMock(),
-        array_devices={},  # missing array-1 and battery-1
-        battery_devices={},
-        load_devices={},
+        layout={},  # missing array-1 and battery-1
     )
     entry.runtime_data = runtime_data
     with patch.object(
@@ -301,3 +295,27 @@ async def test_recalibrate_service_skips_entry_without_runtime_data(hass):
         {"entry_id": entry.entry_id},
         blocking=True,
     )
+
+
+async def test_services_are_back_after_a_reload(hass):
+    """Adding a subentry reloads the entry; the services must survive that."""
+    entry = _entry_with_subentries()
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.config_entries.async_reload(entry.entry_id)
+    assert hass.services.has_service(DOMAIN, SERVICE_RECALIBRATE)
+
+
+async def test_renaming_a_subentry_keeps_its_sensor_alive(hass):
+    """Entities look up their setpoint by name, so a rename needs a reload."""
+    entry = _entry_with_subentries()
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    old = entry.runtime_data
+    subentry = entry.subentries["array-1"]
+    hass.config_entries.async_update_subentry(
+        entry, subentry, data={**subentry.data, "array_name": "Renamed"}
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data is not old
+    assert entry.runtime_data.array_devices["array-1"]["name"] == "Renamed"

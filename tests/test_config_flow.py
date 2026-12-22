@@ -569,3 +569,219 @@ async def test_array_reconfigure_duplicate_name_rejected(hass):
     )
     assert result["type"] == "form"
     assert result["errors"].get(CONF_ARRAY_NAME) == "duplicate_name"
+
+
+# ---------------------------------------------------------------------------
+# Optional fields, renames and values the forms do not show
+# ---------------------------------------------------------------------------
+
+
+async def _subentry_flow(hass, entry, subentry_type, *steps, subentry_id=None):
+    """Run a subentry flow with one input per step and return the last result."""
+    from homeassistant import config_entries
+
+    context = {"source": config_entries.SOURCE_USER}
+    if subentry_id is not None:
+        context = {
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "subentry_id": subentry_id,
+        }
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, subentry_type), context=context
+    )
+    for user_input in steps:
+        result = await hass.config_entries.subentries.async_configure(
+            result["flow_id"], user_input
+        )
+    return result
+
+
+def _entry_with(*subentries, options=None) -> MockConfigEntry:
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="Zero Grid",
+        data=_base_entry().data,
+        options=options or {},
+        subentries_data=subentries,
+    )
+
+
+NUMERIC_PARAMS = {
+    CONF_SETPOINT_ENTITY: "number.solar_limit",
+    CONF_SETPOINT_MIN: 0.0,
+    CONF_SETPOINT_MAX: 100.0,
+}
+CALIBRATED = {
+    CONF_POWER_SENSOR_ENTITY: "sensor.solar_power",
+    "w_per_unit": 42.0,
+    "calibration_confidence": "measured",
+    "derived_max_power_w": 4200.0,
+    "settling_time_s": 20,
+}
+
+
+async def test_array_power_sensor_can_be_left_empty(hass):
+    entry = _entry_with()
+    entry.add_to_hass(hass)
+    result = await _subentry_flow(
+        hass,
+        entry,
+        ARRAY_SUBENTRY_TYPE,
+        {CONF_ARRAY_NAME: " Garage ", CONF_OUTPUT_TYPE: OUTPUT_TYPE_PERCENT},
+        NUMERIC_PARAMS,
+    )
+    assert result["type"] == "create_entry"
+    assert result["title"] == "Garage"
+    assert not result["data"].get(CONF_POWER_SENSOR_ENTITY)
+
+
+async def test_array_reconfigure_rename_and_remove_power_sensor(hass):
+    entry = _entry_with(_array_subentry(extra=CALIBRATED))
+    entry.add_to_hass(hass)
+    await _subentry_flow(
+        hass,
+        entry,
+        ARRAY_SUBENTRY_TYPE,
+        {CONF_ARRAY_NAME: "Roof", CONF_OUTPUT_TYPE: OUTPUT_TYPE_PERCENT},
+        NUMERIC_PARAMS,
+        subentry_id="array-1",
+    )
+    subentry = entry.subentries["array-1"]
+    assert subentry.title == "Roof"
+    assert CONF_POWER_SENSOR_ENTITY not in subentry.data
+    assert subentry.data["w_per_unit"] == 42.0, "same inverter: calibration stays"
+
+
+async def test_array_calibration_is_dropped_with_another_inverter(hass):
+    entry = _entry_with(_array_subentry(extra=CALIBRATED))
+    entry.add_to_hass(hass)
+    await _subentry_flow(
+        hass,
+        entry,
+        ARRAY_SUBENTRY_TYPE,
+        {CONF_ARRAY_NAME: "Solar", CONF_OUTPUT_TYPE: OUTPUT_TYPE_PERCENT},
+        {**NUMERIC_PARAMS, CONF_SETPOINT_ENTITY: "number.other_inverter"},
+        subentry_id="array-1",
+    )
+    data = entry.subentries["array-1"].data
+    assert data["calibration_confidence"] == "estimated"
+    assert "derived_max_power_w" not in data
+    assert "settling_time_s" not in data
+
+
+async def test_battery_reconfigure_validates_and_shows_the_schedule_sensor(hass):
+    first = _battery_subentry()
+    first["data"]["battery_schedule_sensor"] = "sensor.schedule"
+    entry = _entry_with(
+        first, _battery_subentry(subentry_id="battery-2", name="Second")
+    )
+    entry.add_to_hass(hass)
+
+    form = await _subentry_flow(
+        hass, entry, BATTERY_SUBENTRY_TYPE, subentry_id="battery-1"
+    )
+    suggested = {
+        str(key): (key.description or {}).get("suggested_value")
+        for key in form["data_schema"].schema
+    }
+    assert suggested["battery_schedule_sensor"] == "sensor.schedule"
+
+    values = dict(first["data"])
+    for change, field, error in (
+        ({CONF_NAME: "second"}, CONF_NAME, "duplicate_name"),
+        ({CONF_NAME: " "}, CONF_NAME, "name_required"),
+        (
+            {"battery_min_soc": 90, "battery_max_soc": 80},
+            "battery_min_soc",
+            "min_soc_gte_max",
+        ),
+    ):
+        result = await _subentry_flow(
+            hass,
+            entry,
+            BATTERY_SUBENTRY_TYPE,
+            {**values, **change},
+            subentry_id="battery-1",
+        )
+        assert result["errors"] == {field: error}
+
+
+async def test_load_flows(hass):
+    """Numeric and switch loads: validation, optional fields, reconfigure."""
+    entry = _entry_with()
+    entry.add_to_hass(hass)
+    params = {**NUMERIC_PARAMS, CONF_SETPOINT_ENTITY: "number.ev", "w_per_unit": 230}
+    kind = {"load_name": "EV", "load_type": "numeric"}
+
+    result = await _subentry_flow(
+        hass, entry, "load", kind, {**params, CONF_SETPOINT_MIN: 100}
+    )
+    assert result["errors"] == {CONF_SETPOINT_MIN: "min_gte_max"}
+    result = await _subentry_flow(hass, entry, "load", {**kind, "load_name": " "})
+    assert result["errors"] == {"load_name": "name_required"}
+
+    result = await _subentry_flow(
+        hass, entry, "load", kind, {**params, "load_absolute_min_w": 1380}
+    )
+    assert result["type"] == "create_entry"
+    (subentry_id,) = entry.subentries
+    result = await _subentry_flow(hass, entry, "load", kind)
+    assert result["errors"] == {"load_name": "duplicate_name"}
+
+    # 0 removes the minimum again.
+    await _subentry_flow(
+        hass,
+        entry,
+        "load",
+        kind,
+        {**params, "load_absolute_min_w": 0},
+        subentry_id=subentry_id,
+    )
+    assert "load_absolute_min_w" not in entry.subentries[subentry_id].data
+
+    await _subentry_flow(
+        hass,
+        entry,
+        "load",
+        {"load_name": "Boiler", "load_type": "switch"},
+        {CONF_SETPOINT_ENTITY: "switch.boiler", "load_power_w": 2000},
+        subentry_id=subentry_id,
+    )
+    assert entry.subentries[subentry_id].title == "Boiler"
+    assert entry.subentries[subentry_id].data["load_type"] == "switch"
+
+
+async def test_options_keep_the_controller_switched_off(hass):
+    """Saving the options must not start a controller the user turned off."""
+    entry = _entry_with(options={"controller_enabled": False, "kp": 1.5, "ki": 0.015})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_NAME: "ZGC",
+            CONF_GRID_IMPORT_SENSORS: ["sensor.import_a"],
+            CONF_GRID_EXPORT_SENSORS: [],
+            "aggressiveness": "cautious",
+        },
+    )
+    assert result["data"]["controller_enabled"] is False
+    assert "kp" not in result["data"], "gains follow the aggressiveness"
+
+
+def test_translations_have_the_same_keys():
+    import json
+    from pathlib import Path
+
+    def keys(node, prefix=""):
+        for key, value in node.items():
+            yield prefix + key
+            if isinstance(value, dict):
+                yield from keys(value, f"{prefix}{key}.")
+
+    folder = Path(__file__).parents[1] / "custom_components" / DOMAIN
+    files = [folder / "strings.json", *(folder / "translations").glob("*.json")]
+    strings, *others = (set(keys(json.loads(f.read_text("utf-8")))) for f in files)
+    assert len(others) == 2
+    for other in others:
+        assert other == strings

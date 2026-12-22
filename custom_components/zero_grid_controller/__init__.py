@@ -22,7 +22,11 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from .const import (
     ARRAY_SUBENTRY_TYPE,
     BATTERY_SUBENTRY_TYPE,
+    CONF_ARRAY_NAME,
+    CONF_LOAD_NAME,
+    CONF_LOAD_TYPE,
     CONF_NAME,
+    CONF_OUTPUT_TYPE,
     DOMAIN,
     LOAD_SUBENTRY_TYPE,
     PLATFORMS,
@@ -49,11 +53,34 @@ class ZGCData:
     array_devices: dict[str, DeviceInfo] = field(default_factory=dict)
     battery_devices: dict[str, DeviceInfo] = field(default_factory=dict)
     load_devices: dict[str, DeviceInfo] = field(default_factory=dict)
+    layout: dict[str, tuple[object, ...]] = field(default_factory=dict)
+
+
+def _layout(entry: ConfigEntry) -> dict[str, tuple[object, ...]]:
+    """Return the subentry properties that devices and entities are built from."""
+    return {
+        subentry_id: (
+            subentry.subentry_type,
+            *(
+                subentry.data.get(key)
+                for key in (
+                    CONF_NAME,
+                    CONF_ARRAY_NAME,
+                    CONF_LOAD_NAME,
+                    CONF_OUTPUT_TYPE,
+                    CONF_LOAD_TYPE,
+                )
+            ),
+        )
+        for subentry_id, subentry in entry.subentries.items()
+    }
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Zero Grid Controller from a config entry."""
     _LOGGER.info("Setting up Zero Grid Controller entry %s", entry.entry_id)
+    # Unloading removed them; async_setup does not run again on a reload.
+    _register_services(hass)
 
     name = entry.data.get(CONF_NAME, entry.title)
     version = _MANIFEST.get("version", "unknown")
@@ -115,6 +142,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         array_devices=array_devices,
         battery_devices=battery_devices,
         load_devices=load_devices,
+        layout=_layout(entry),
     )
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -137,10 +165,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         entry.runtime_data = None
-        # A reload comes back within seconds and keeps the setpoints; an entry
-        # that is being disabled leaves nobody to steer the actuators.
-        if coordinator is not None and entry.disabled_by is not None:
-            await coordinator.async_release_actuators()
         # Remove domain services when the last entry is unloaded.
         remaining = [
             e
@@ -150,6 +174,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not remaining:
             hass.services.async_remove(DOMAIN, SERVICE_RESET_PID)
             hass.services.async_remove(DOMAIN, SERVICE_RECALIBRATE)
+        # A reload comes back within seconds and keeps the setpoints; an entry
+        # that is being disabled leaves nobody to steer the actuators.
+        if coordinator is not None and entry.disabled_by is not None:
+            await coordinator.async_release_actuators()
     return unload_ok
 
 
@@ -201,16 +229,10 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         await hass.config_entries.async_reload(entry.entry_id)
         return
 
-    # When subentries are added or removed the device and entity registry need
-    # to be updated, which requires a full platform reload.  For plain options
+    # Devices and entities follow the subentries, so adding, removing, renaming
+    # or changing the type of one requires a full platform reload. For other
     # changes a lightweight coordinator reload is sufficient.
-    current_ids = frozenset(entry.subentries)
-    known_ids = (
-        frozenset(entry.runtime_data.array_devices)
-        | frozenset(entry.runtime_data.battery_devices)
-        | frozenset(entry.runtime_data.load_devices)
-    )
-    if current_ids != known_ids:
+    if _layout(entry) != entry.runtime_data.layout:
         await hass.config_entries.async_reload(entry.entry_id)
         return
 

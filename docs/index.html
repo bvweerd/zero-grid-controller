@@ -3,62 +3,87 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:">
 <title>Zero Grid Controller Analyzer</title>
-<script src="https://cdn.tailwindcss.com"></script>
 <style>
-  body { background: linear-gradient(180deg, #f8fafc 0%, #eef2ff 100%); }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; font: 1rem/1.5 system-ui, sans-serif; color: #0f172a; background: linear-gradient(180deg, #f8fafc 0%, #eef2ff 100%); }
+  main { max-width: 64rem; margin: 0 auto; padding: 2rem 1rem; }
+  h1 { margin: 0; font-size: 1.875rem; }
+  h2, h3 { margin: 0 0 0.75rem; font-size: 0.8125rem; letter-spacing: 0.03em; text-transform: uppercase; color: #64748b; }
+  h3 { margin: 0; font-weight: 400; }
+  p { margin: 0.25rem 0 0; color: #64748b; font-size: 0.875rem; }
+  .card { margin-bottom: 1rem; padding: 1.25rem; background: #fff; border: 1px solid #e2e8f0; border-radius: 1rem; }
+  .scroll { overflow: auto; }
+  .grid { display: grid; gap: 0 1rem; }
+  .summary { grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
+  @media (min-width: 56rem) { .split { grid-template-columns: 1fr 2fr; } }
+  .figure { font-size: 1.5rem; font-weight: 800; }
+  .hidden { display: none; }
+  .drop-zone { padding: 2.5rem; text-align: center; cursor: pointer; border: 2px dashed #cbd5e1; border-radius: 1rem; }
   .drop-zone.drag-over { border-color: #0f766e; background: #ecfeff; }
-  .kv-row { display: flex; justify-content: space-between; border-bottom: 1px solid #e5e7eb; padding: 0.35rem 0; }
-  .kv-label { color: #6b7280; font-size: 0.8125rem; }
-  .kv-value { color: #111827; font-weight: 600; font-size: 0.8125rem; }
+  button { margin-top: 1rem; padding: 0.5rem 1rem; font: inherit; font-size: 0.875rem; color: #fff; background: #0f766e; border: 0; border-radius: 0.75rem; cursor: pointer; }
+  button.link { padding: 0; color: #0f766e; background: none; }
+  textarea { width: 100%; margin-top: 1rem; padding: 0.75rem; font: 0.75rem monospace; border: 1px solid #cbd5e1; border-radius: 0.75rem; }
+  .error { margin-top: 1rem; padding: 0.75rem; font: 0.875rem monospace; color: #be123c; background: #fff1f2; border: 1px solid #fecdd3; border-radius: 0.75rem; }
+  .kv-row { display: flex; justify-content: space-between; border-bottom: 1px solid #e5e7eb; padding: 0.35rem 0; font-size: 0.8125rem; }
+  .kv-label { color: #6b7280; }
+  .kv-value { font-weight: 600; }
   .badge { display: inline-flex; border-radius: 9999px; padding: 0.1rem 0.55rem; font-size: 0.75rem; font-weight: 600; }
   .badge-ok { background: #dcfce7; color: #166534; }
-  .badge-info { background: #dbeafe; color: #1d4ed8; }
   .badge-warn { background: #fef3c7; color: #92400e; }
-  .badge-err { background: #fee2e2; color: #991b1b; }
-  .tip { border-left: 4px solid transparent; border-radius: 0.75rem; padding: 0.9rem 1rem; }
+  .tip { margin-bottom: 0.75rem; border-left: 4px solid transparent; border-radius: 0.75rem; padding: 0.9rem 1rem; }
   .tip-ok { background: #f0fdf4; border-color: #22c55e; }
   .tip-info { background: #eff6ff; border-color: #3b82f6; }
   .tip-warn { background: #fffbeb; border-color: #f59e0b; }
   .tip-err { background: #fef2f2; border-color: #ef4444; }
-  table { width: 100%; font-size: 0.8rem; }
+  table { width: 100%; font-size: 0.8rem; border-collapse: collapse; }
   th, td { border: 1px solid #e5e7eb; padding: 0.45rem 0.55rem; text-align: left; }
 </style>
 </head>
-<body class="text-slate-900 min-h-screen">
-<main class="max-w-5xl mx-auto px-4 py-8 space-y-6">
-  <header class="bg-white/90 backdrop-blur rounded-2xl border border-slate-200 p-6 shadow-sm">
-    <h1 class="text-3xl font-black tracking-tight">Zero Grid Controller Analyzer</h1>
-    <p class="text-sm text-slate-500 mt-1">Upload or paste a diagnostics JSON snapshot from Home Assistant to inspect your controller state.</p>
+<body>
+<main>
+  <header class="card">
+    <h1>Zero Grid Controller Analyzer</h1>
+    <p>Upload or paste a diagnostics JSON snapshot from Home Assistant to inspect your controller state. The file stays in your browser.</p>
   </header>
 
-  <section class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-    <div id="drop-zone" class="drop-zone border-2 border-dashed border-slate-300 rounded-2xl p-10 text-center cursor-pointer transition-colors">
-      <div class="text-5xl mb-3">⚡</div>
-      <div class="text-lg font-semibold">Drop <code>diagnostics.json</code> here</div>
-      <div class="text-sm text-slate-500 mt-1">or click to browse, or paste JSON below</div>
+  <section class="card">
+    <div id="drop-zone" class="drop-zone">
+      <strong>Drop <code>diagnostics.json</code> here</strong>
+      <p>or click to browse, or paste JSON below</p>
       <input type="file" id="file-input" accept=".json" class="hidden">
     </div>
-    <button id="paste-toggle" class="mt-4 text-sm font-medium text-teal-700 hover:underline">Toggle pasted JSON</button>
-    <div id="paste-area" class="hidden mt-4">
-      <textarea id="json-input" rows="9" class="w-full border border-slate-300 rounded-xl p-3 font-mono text-xs" placeholder="Paste the diagnostics JSON here"></textarea>
-      <button id="parse-btn" class="mt-3 px-4 py-2 rounded-xl bg-teal-700 text-white text-sm font-semibold">Analyze</button>
+    <button id="paste-toggle" class="link">Toggle pasted JSON</button>
+    <div id="paste-area" class="hidden">
+      <textarea id="json-input" rows="9" placeholder="Paste the diagnostics JSON here"></textarea>
+      <button id="parse-btn">Analyze</button>
     </div>
-    <div id="parse-error" class="hidden mt-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-sm font-mono"></div>
+    <div id="parse-error" class="error hidden"></div>
   </section>
 
-  <section id="dashboard" class="hidden space-y-6">
-    <div class="grid gap-4 md:grid-cols-4">
-      <div class="bg-white rounded-2xl border border-slate-200 p-4"><div class="text-xs uppercase tracking-wide text-slate-500">Status</div><div id="summary-status" class="text-2xl font-black mt-1">—</div></div>
-      <div class="bg-white rounded-2xl border border-slate-200 p-4"><div class="text-xs uppercase tracking-wide text-slate-500">Grid filtered</div><div id="summary-grid" class="text-2xl font-black mt-1">—</div></div>
-      <div class="bg-white rounded-2xl border border-slate-200 p-4"><div class="text-xs uppercase tracking-wide text-slate-500">PID output</div><div id="summary-pid" class="text-2xl font-black mt-1">—</div></div>
-      <div class="bg-white rounded-2xl border border-slate-200 p-4"><div class="text-xs uppercase tracking-wide text-slate-500">Arrays</div><div id="summary-arrays" class="text-2xl font-black mt-1">—</div></div>
-      <div class="bg-white rounded-2xl border border-slate-200 p-4"><div class="text-xs uppercase tracking-wide text-slate-500">Loads</div><div id="summary-loads" class="text-2xl font-black mt-1">—</div></div>
+  <section id="dashboard" class="hidden">
+    <div class="grid summary">
+      <div class="card"><h3>Status</h3><div id="summary-status" class="figure">—</div></div>
+      <div class="card"><h3>Grid filtered</h3><div id="summary-grid" class="figure">—</div></div>
+      <div class="card"><h3>PID output</h3><div id="summary-pid" class="figure">—</div></div>
+      <div class="card"><h3>Arrays</h3><div id="summary-arrays" class="figure">—</div></div>
+      <div class="card"><h3>Loads</h3><div id="summary-loads" class="figure">—</div></div>
     </div>
 
-    <div class="grid gap-4 lg:grid-cols-3">
-      <div class="bg-white rounded-2xl border border-slate-200 p-5">
-        <h2 class="font-bold text-sm uppercase tracking-wide text-slate-500 mb-3">PID &amp; Config</h2>
+    <div class="grid split">
+      <div class="card">
+        <h2>PID &amp; Config</h2>
+        <div id="pid-list"></div>
+      </div>
+      <div class="card">
+        <h2>Recommendations</h2>
+        <div id="tips"></div>
+      </div>
+    </div>
+
+    <div class="card scroll">
+      <h2>PID &amp; Config</h2>
         <div id="pid-list"></div>
       </div>
       <div class="bg-white rounded-2xl border border-slate-200 p-5 lg:col-span-2">
@@ -75,16 +100,16 @@
       </table>
     </div>
 
-    <div class="bg-white rounded-2xl border border-slate-200 p-5 overflow-auto">
-      <h2 class="font-bold text-sm uppercase tracking-wide text-slate-500 mb-3">Batteries</h2>
+    <div class="card scroll">
+      <h2>Batteries</h2>
       <table>
         <thead><tr><th>Name</th><th>Max charge</th><th>Max discharge</th><th>Current setpoint</th></tr></thead>
         <tbody id="batteries-table"></tbody>
       </table>
     </div>
 
-    <div class="bg-white rounded-2xl border border-slate-200 p-5 overflow-auto">
-      <h2 class="font-bold text-sm uppercase tracking-wide text-slate-500 mb-3">Controllable Loads</h2>
+    <div class="card scroll">
+      <h2>Controllable Loads</h2>
       <table>
         <thead><tr><th>Name</th><th>Type</th><th>Power / W per unit</th><th>Min active (W)</th><th>Setpoint</th><th>Priority</th></tr></thead>
         <tbody id="loads-table"></tbody>
