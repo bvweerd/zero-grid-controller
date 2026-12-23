@@ -34,6 +34,7 @@ from .const import (
     SERVICE_RESET_PID,
 )
 from .coordinator import ZeroGridCoordinator
+from .repairs import dismiss_export_sensor_missing
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -183,6 +184,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Leave the actuators in their safe state when the entry is removed."""
+    dismiss_export_sensor_missing(hass, entry.entry_id)
     if entry.disabled_by is None:
         await ZeroGridCoordinator(hass, entry).async_release_actuators()
 

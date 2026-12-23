@@ -7,7 +7,7 @@
         "data": {
           "name": "Integratienaam",
           "grid_import_sensors": "Grid importsensoren (vermogen afgenomen van net)",
-          "grid_export_sensors": "Grid exportsensoren (vermogen geleverd aan net, optioneel)",
+          "grid_export_sensors": "Grid exportsensoren (vermogen geleverd aan net) — alleen leeg laten bij één nettometer",
           "deadband_w": "Negeringszone (W)",
           "ewm_alpha": "Signaalfiltering (0 = zwaar, 1 = geen)",
           "aggressiveness": "Reactiesnelheid",
@@ -16,6 +16,8 @@
           "grid_timeout_s": "Time-out netmeter (s)"
         },
         "data_description": {
+          "grid_import_sensors": "Twee aparte meters: alleen het vermogen dat je van het net afneemt. Eén nettometer: de sensor die negatief wordt als je teruglevert.",
+          "grid_export_sensors": "Vul dit in als je meter een aparte sensor voor teruglevering heeft. Laat het alleen leeg als de importsensor negatief wordt bij teruglevering. Als geen van beide teruglevering laat zien, telt die als 0 W en wordt er niets teruggeregeld.",
           "deadband_w": "Gridschommelingen binnen ±deze waarde worden genegeerd. Voorkomt constante micro-aanpassingen als het al bijna nul is. Begin met 20 W.",
           "ewm_alpha": "Hoe snel de controller reageert op gridwijzigingen. Lager = vloeiender maar trager (0,1), hoger = sneller maar grilliger (0,5). Standaard 0,3 is geschikt voor de meeste systemen.",
           "aggressiveness": "Hoe snel de controller reageert na kalibratie. Voorzichtig = stabiel, traag. Normaal = uitgebalanceerd. Snel = vlug, kan overshoot geven.",
@@ -230,7 +232,7 @@
         "data": {
           "name": "Integratienaam",
           "grid_import_sensors": "Grid importsensoren",
-          "grid_export_sensors": "Grid exportsensoren (optioneel)",
+          "grid_export_sensors": "Grid exportsensoren — alleen leeg laten bij één nettometer",
           "deadband_w": "Negeringszone (W)",
           "ewm_alpha": "Signaalfiltering (0 = zwaar, 1 = geen)",
           "aggressiveness": "Reactiesnelheid",
@@ -239,6 +241,8 @@
           "grid_timeout_s": "Time-out netmeter (s)"
         },
         "data_description": {
+          "grid_import_sensors": "Twee aparte meters: alleen het vermogen dat je van het net afneemt. Eén nettometer: de sensor die negatief wordt als je teruglevert.",
+          "grid_export_sensors": "Vul dit in als je meter een aparte sensor voor teruglevering heeft. Laat het alleen leeg als de importsensor negatief wordt bij teruglevering. Als geen van beide teruglevering laat zien, telt die als 0 W en wordt er niets teruggeregeld.",
           "deadband_w": "Gridschommelingen binnen ±deze waarde worden genegeerd. Voorkomt constante micro-aanpassingen als het al bijna nul is. Begin met 20 W.",
           "ewm_alpha": "Hoe snel de controller reageert op gridwijzigingen. Lager = vloeiender maar trager (0,1), hoger = sneller maar grilliger (0,5). Standaard 0,3 is geschikt voor de meeste systemen.",
           "aggressiveness": "Hoe snel de controller reageert na kalibratie. Voorzichtig = stabiel, traag. Normaal = uitgebalanceerd. Snel = vlug, kan overshoot geven.",
@@ -368,6 +372,10 @@
     }
   },
   "issues": {
+    "export_sensor_missing": {
+      "title": "Teruglevering lijkt niet te worden gemeten",
+      "description": "Er is geen exportsensor ingesteld. De importsensor staat al 10 minuten op precies 0 W terwijl de zon schijnt, en is sinds de start van Home Assistant niet negatief geweest. Waarschijnlijk meet hij alleen afname. Dan ziet de regelaar 0 W terwijl je teruglevert, en regelt hij niets terug.\n\nOpen de opties van Zero Grid Controller en kies bij de grid exportsensoren de sensor voor vermogen dat aan het net wordt geleverd.\n\nHeb je één nettometer die negatief wordt bij teruglevering? Dan kun je deze melding negeren; bij de eerste negatieve waarde verdwijnt ze ook vanzelf."
+    },
     "grid_sensor_unavailable": {
       "title": "Gridsensor niet beschikbaar",
       "description": "De geconfigureerde gridsensoren zijn niet beschikbaar of melden geen nieuwe waarden meer. Zero Grid Controller kan het gridvermogen niet meten en heeft een veilige toestand aangenomen. Controleer of de gridsensoren online zijn en geldige waarden rapporteren."

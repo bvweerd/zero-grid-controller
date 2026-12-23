@@ -38,7 +38,7 @@ Change these later with **Configure**.
 
 | Setting | Default | Description |
 |---|---|---|
-| Grid import / export sensors | – | One or more power sensors each; they are added up |
+| Grid import / export sensors | – | One or more power sensors each; they are added up. Leave export empty only if the import sensor goes negative when you export; otherwise export reads as 0 W and nothing is curtailed |
 | Ignore zone (deadband) | 20 W | Smaller grid errors are ignored |
 | Signal smoothing (EWM alpha) | 0.3 | Lower is smoother but slower |
 | Response speed | Normal | Cautious for slow inverters or a noisy meter; Fast may overshoot |

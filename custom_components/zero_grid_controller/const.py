@@ -121,6 +121,10 @@ GRID_UNAVAILABLE_TOLERANCE_CYCLES = 3
 # A grid meter that has not reported anything for this long counts as
 # unavailable, even though Home Assistant still shows its last value. 0 = off.
 DEFAULT_GRID_TIMEOUT_S = 300.0
+# A meter that shows exactly 0 W for this long while an array produces at least
+# this much, and that never went negative, most likely cannot show export.
+EXPORT_CHECK_S = 600.0
+EXPORT_CHECK_MIN_PV_W = 200.0
 
 # A service call that does not return must not block the control loop.
 SERVICE_CALL_TIMEOUT_S = 10.0
