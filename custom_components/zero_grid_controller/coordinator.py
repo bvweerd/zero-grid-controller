@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
@@ -55,6 +55,8 @@ from .const import (
     DEFAULT_KI,
     DEFAULT_OUTPUT_MAX_W,
     DOMAIN,
+    EXPORT_CHECK_MIN_PV_W,
+    EXPORT_CHECK_S,
     GRID_UNAVAILABLE_TOLERANCE_CYCLES,
     LOAD_SUBENTRY_TYPE,
     SERVICE_CALL_TIMEOUT_S,
@@ -63,7 +65,12 @@ from .const import (
 from .control_engine import ControlCycleResult, ControlEngine
 from .load import load_config_from_subentry
 from .pid import PIDController
-from .repairs import dismiss_grid_sensor_unavailable, raise_grid_sensor_unavailable
+from .repairs import (
+    dismiss_export_sensor_missing,
+    dismiss_grid_sensor_unavailable,
+    raise_export_sensor_missing,
+    raise_grid_sensor_unavailable,
+)
 from .utils import available_state, last_reported, read_number, read_power_w
 
 _LOGGER = logging.getLogger(__name__)
@@ -103,6 +110,8 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
         self._calibration_task: asyncio.Task[object] | None = None
         self._grid_sensor_unavailable: bool = False
         self._grid_unavail_count: int = 0
+        self._grid_was_negative: bool = False
+        self._zero_grid_since: datetime | None = None
         # Set by sensor.py after entity registration
         self.calibration_progress_sensor: ZGCCalibrationProgressSensor | None = None
 
@@ -198,6 +207,8 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
         )
         self._import_sensors: list[str] = data.get(CONF_GRID_IMPORT_SENSORS, [])
         self._export_sensors: list[str] = data.get(CONF_GRID_EXPORT_SENSORS, [])
+        if self._export_sensors:
+            dismiss_export_sensor_missing(self.hass, entry.entry_id)
 
         if not hasattr(self, "_engine"):
             # First initialization — create the engine
@@ -339,6 +350,7 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
                 if self._grid_sensor_unavailable:
                     self._grid_sensor_unavailable = False
                     dismiss_grid_sensor_unavailable(self.hass)
+            self._check_export_is_measured(grid_raw)
 
             return await self._engine.run_cycle(
                 grid_raw=grid_raw,
@@ -355,6 +367,45 @@ class ZeroGridCoordinator(DataUpdateCoordinator[ZGCResult]):
                 translation_key="coordinator_update_failed",
                 translation_placeholders={"error": str(err)},
             ) from err
+
+    def _check_export_is_measured(self, grid_raw: float | None) -> None:
+        """Warn when export most likely reads as 0 W, so nothing is curtailed.
+
+        Without an export sensor the import sensor must go negative on export. A
+        meter for import only shows exactly 0 W as long as the house exports; a
+        net meter that is steered to zero keeps moving around it.
+        """
+        if self._export_sensors or self._grid_was_negative:
+            return
+        if grid_raw is not None and grid_raw < 0:
+            self._grid_was_negative = True
+            dismiss_export_sensor_missing(self.hass, self._entry.entry_id)
+            return
+        export_is_a_problem = self._mode in (
+            ControllerMode.ZERO_GRID,
+            ControllerMode.ZERO_EXPORT,
+        )
+        if grid_raw != 0 or not export_is_a_problem or not self._pv_is_producing():
+            self._zero_grid_since = None
+            return
+        now = dt_util.utcnow()
+        if self._zero_grid_since is None:
+            self._zero_grid_since = now
+        elif (now - self._zero_grid_since).total_seconds() >= EXPORT_CHECK_S:
+            raise_export_sensor_missing(self.hass, self._entry.entry_id)
+
+    def _pv_is_producing(self) -> bool:
+        """Return True if the arrays deliver power, or could when not measured."""
+        measured = [
+            self.read_power_w(array.power_sensor_entity)
+            for array in self.arrays
+            if array.power_sensor_entity
+        ]
+        if measured:
+            # Some inverters report production as a negative number
+            produced = sum(abs(power) for power in measured if power is not None)
+            return produced >= EXPORT_CHECK_MIN_PV_W
+        return bool(self.arrays) and self.entity_state("sun.sun") == "above_horizon"
 
     # ------------------------------------------------------------------
     # HA enable/disable and PID control

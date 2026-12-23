@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.zero_grid_controller.array import (
@@ -244,6 +245,81 @@ async def test_battery_that_does_not_respond_does_not_block_curtailment(
     await plant.run(coordinator, 900)
     # PV recovery keeps trying the battery with steps of 200 W.
     assert max(map(abs, plant.trace[-24:])) <= 200
+
+
+def _export_issue(hass):
+    issues = ir.async_get(hass).issues
+    return next((i for _, i in issues if i.startswith("export_sensor_missing")), None)
+
+
+async def test_missing_export_sensor_is_reported(hass, freezer):
+    """5 kW sun and an import-only meter: the controller sees 0 W."""
+    plant = Plant(hass, freezer)
+    coordinator = _coordinator(hass, arrays=[_array()], grid_export_sensors=[])
+    await plant.run(coordinator, 590)
+    assert _export_issue(hass) is None
+    await plant.run(coordinator, 30)
+    assert _export_issue(hass) is not None
+    assert plant.limit == 100.0
+
+    # Solved by filling in the export sensor
+    hass.config_entries.async_update_entry(
+        coordinator._entry,
+        data={**coordinator._entry.data, "grid_export_sensors": ["sensor.grid_export"]},
+    )
+    coordinator.reload_config()
+    assert _export_issue(hass) is None
+
+
+@pytest.mark.parametrize("mode", ["zero_import", "maximize_export"])
+async def test_no_export_warning_when_export_is_allowed(hass, freezer, mode):
+    plant = Plant(hass, freezer)
+    coordinator = _coordinator(
+        hass, arrays=[_array()], grid_export_sensors=[], control_mode=mode
+    )
+    await plant.run(coordinator, 1800)
+    assert _export_issue(hass) is None
+
+
+@pytest.mark.parametrize("sun", ["above_horizon", "below_horizon", None])
+async def test_missing_export_sensor_without_a_measured_array(hass, freezer, sun):
+    if sun:
+        hass.states.async_set("sun.sun", sun)
+    plant = Plant(hass, freezer)
+    array = _array(power_sensor_entity=None)
+    coordinator = _coordinator(hass, arrays=[array], grid_export_sensors=[])
+    await plant.run(coordinator, 1200)
+    assert (_export_issue(hass) is not None) is (sun == "above_horizon")
+
+
+async def test_net_meter_needs_no_export_sensor(hass, freezer):
+    """Also not when it stays at exactly 0 W later on."""
+    plant = Plant(hass, freezer)
+    coordinator = _coordinator(
+        hass,
+        arrays=[_array()],
+        grid_import_sensors=["sensor.grid_net"],
+        grid_export_sensors=[],
+        grid_timeout_s=0,
+    )
+    hass.states.async_set("sensor.grid_net", "0")
+    await plant.run(coordinator, 700)
+    assert _export_issue(hass) is not None
+
+    hass.states.async_set("sensor.grid_net", "-1")
+    await plant.run(coordinator, 5)
+    assert _export_issue(hass) is None
+    hass.states.async_set("sensor.grid_net", "0")
+    await plant.run(coordinator, 1200)
+    assert _export_issue(hass) is None
+
+
+@pytest.mark.parametrize(("sun_w", "load_w"), [(0.0, 0.0), (400.0, 500.0)])
+async def test_no_export_warning_at_night_or_with_import(hass, freezer, sun_w, load_w):
+    plant = Plant(hass, freezer, sun_w=sun_w, load_w=load_w)
+    coordinator = _coordinator(hass, arrays=[_array()], grid_export_sensors=[])
+    await plant.run(coordinator, 1800)
+    assert _export_issue(hass) is None
 
 
 async def test_curtailing_starts_at_the_actual_output(hass, freezer):

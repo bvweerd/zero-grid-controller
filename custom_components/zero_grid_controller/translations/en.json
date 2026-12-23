@@ -7,7 +7,7 @@
         "data": {
           "name": "Integration name",
           "grid_import_sensors": "Grid import sensors (power drawn from grid)",
-          "grid_export_sensors": "Grid export sensors (power delivered to grid, optional)",
+          "grid_export_sensors": "Grid export sensors (power delivered to grid) — leave empty only for one net meter",
           "deadband_w": "Ignore zone (W)",
           "ewm_alpha": "Signal smoothing (0 = heavy, 1 = none)",
           "aggressiveness": "Response speed",
@@ -16,6 +16,8 @@
           "grid_timeout_s": "Grid meter timeout (s)"
         },
         "data_description": {
+          "grid_import_sensors": "Two separate meters: only the power drawn from the grid. One net meter: the sensor that goes negative when you export.",
+          "grid_export_sensors": "Fill this in if your meter has a separate sensor for export. Leave it empty only if the import sensor goes negative when you export. If neither shows export, it reads as 0 W and nothing is curtailed.",
           "deadband_w": "Grid swings within ±this value are ignored. Prevents constant micro-adjustments when already close to zero. Start with 20 W.",
           "ewm_alpha": "How quickly the controller reacts to grid changes. Lower = smoother but slower (0.1), higher = faster but jumpier (0.5). Default 0.3 suits most systems.",
           "aggressiveness": "How fast the controller responds after calibration. Cautious = stable, slow. Normal = balanced. Fast = quick, may overshoot.",
@@ -230,7 +232,7 @@
         "data": {
           "name": "Integration name",
           "grid_import_sensors": "Grid import sensors",
-          "grid_export_sensors": "Grid export sensors (optional)",
+          "grid_export_sensors": "Grid export sensors — leave empty only for one net meter",
           "deadband_w": "Ignore zone (W)",
           "ewm_alpha": "Signal smoothing (0 = heavy, 1 = none)",
           "aggressiveness": "Response speed",
@@ -239,6 +241,8 @@
           "grid_timeout_s": "Grid meter timeout (s)"
         },
         "data_description": {
+          "grid_import_sensors": "Two separate meters: only the power drawn from the grid. One net meter: the sensor that goes negative when you export.",
+          "grid_export_sensors": "Fill this in if your meter has a separate sensor for export. Leave it empty only if the import sensor goes negative when you export. If neither shows export, it reads as 0 W and nothing is curtailed.",
           "deadband_w": "Grid swings within ±this value are ignored. Prevents constant micro-adjustments when already close to zero. Start with 20 W.",
           "ewm_alpha": "How quickly the controller reacts to grid changes. Lower = smoother but slower (0.1), higher = faster but jumpier (0.5). Default 0.3 suits most systems.",
           "aggressiveness": "How fast the controller responds after calibration. Cautious = stable, slow. Normal = balanced. Fast = quick, may overshoot.",
@@ -368,6 +372,10 @@
     }
   },
   "issues": {
+    "export_sensor_missing": {
+      "title": "Export to the grid does not seem to be measured",
+      "description": "No export sensor is configured. The import sensor has been at exactly 0 W for 10 minutes while the sun shines, and it has not been negative since Home Assistant started. It probably only measures import. Then the controller sees 0 W while you export, and does not curtail.\n\nOpen the options of Zero Grid Controller and select the sensor for power delivered to the grid under grid export sensors.\n\nIf you have one net meter that goes negative on export, you can ignore this message; it also disappears by itself at the first negative value."
+    },
     "grid_sensor_unavailable": {
       "title": "Grid sensor unavailable",
       "description": "The configured grid power sensor(s) are unavailable or have stopped reporting. Zero Grid Controller cannot measure grid power and has entered safe state. Check that your grid sensors are online and reporting valid states."
