@@ -56,6 +56,8 @@ class EngineState:
         self._settling_until: dict[str, float] = {}
         self._load_settling_until: dict[str, float] = {}
         self._battery_pending_until: dict[str, float] = {}
+        # Moment of the last battery command, and the power measured just before.
+        self._battery_command: dict[str, tuple[float, float]] = {}
         # When the grid reading of this cycle was taken (monotonic clock).
         self._sample_time: float = 0.0
         self._sample_interval_s: float = 0.0
@@ -137,6 +139,7 @@ class EngineState:
                 (
                     self._current_battery_setpoints,
                     self._battery_pending_until,
+                    self._battery_command,
                     self._last_soc,
                 ),
             ),
@@ -168,6 +171,11 @@ class EngineState:
             return False
         return self._sample_time >= until or now >= until + GRID_SAMPLE_WAIT_MAX_S
 
+    @property
+    def _slow_meter(self) -> bool:
+        """True if the meter reports less often than the control cycle runs."""
+        return self._sample_interval_s > 1.5 * CONTROL_INTERVAL_S
+
     def _start_settling(
         self, store: dict[str, float], name: str, now: float, settle_s: float
     ) -> None:
@@ -179,8 +187,7 @@ class EngineState:
         """
         until = now + settle_s
         store[name] = until
-        slow_meter = self._sample_interval_s > 1.5 * CONTROL_INTERVAL_S
-        if settle_s > 0 and slow_meter:
+        if settle_s > 0 and self._slow_meter:
             self._reseed_filter_after = max(self._reseed_filter_after or 0.0, until)
 
     def _load_level(self, load: LoadConfig) -> float:

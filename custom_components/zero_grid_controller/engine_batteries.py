@@ -10,8 +10,10 @@ from .battery import BatteryConfig
 from .const import (
     BATTERY_PENDING_S,
     BATTERY_WRITE_THRESHOLD_W,
+    GRID_SAMPLE_WAIT_MAX_S,
     PV_RECOVERY_STEP_W,
     PV_RECOVERY_TRACKING_TOLERANCE_W,
+    SAMPLE_JITTER_S,
     ControllerMode,
 )
 from .engine_state import EngineState
@@ -47,19 +49,61 @@ class BatteryState:
 class BatteryLayer(EngineState):
     """Commands the batteries within their power and SoC limits."""
 
-    def _read_battery_states(self, batteries: list[BatteryConfig]) -> BatteryState:
+    def _grid_predates_command(self, name: str, now: float) -> bool:
+        """Return True while the grid reading is older than the last command."""
+        if not self._slow_meter or name not in self._battery_command:
+            return False
+        commanded_at, _ = self._battery_command[name]
+        return (
+            self._sample_time <= commanded_at
+            and now < commanded_at + GRID_SAMPLE_WAIT_MAX_S
+        )
+
+    def _battery_actual_w(self, battery: BatteryConfig, now: float) -> float:
+        """Return the battery power that belongs to the current grid reading.
+
+        A meter that reports every 30-60 s still shows the error that the last
+        command corrected. Together with the new battery power it would be
+        corrected twice, so the power from before the command counts until then.
+        Falls back to the commanded setpoint when the sensor is unavailable.
+        """
+        if self._grid_predates_command(battery.name, now):
+            return self._battery_command[battery.name][1]
+        actual = self.read_power_w(battery.sensor_entity)
+        if actual is None:
+            return self._current_battery_setpoints.get(battery.name, 0.0)
+        return actual
+
+    def _battery_pending(self, name: str, now: float) -> bool:
+        """Return True while the last command may not be visible in the readings."""
+        return now < self._battery_pending_until.get(
+            name, 0.0
+        ) or self._grid_predates_command(name, now)
+
+    def _start_battery_pending(
+        self, battery: BatteryConfig, now: float, actual_w: float
+    ) -> None:
+        """Remember when and from which power the battery was commanded."""
+        self._battery_pending_until[battery.name] = now + BATTERY_PENDING_S
+        if not self._grid_predates_command(battery.name, now):
+            self._battery_command[battery.name] = (now, actual_w)
+        if self._slow_meter:
+            # Later than now: this cycle's own reading may be 0 s old.
+            self._reseed_filter_after = max(
+                self._reseed_filter_after or 0.0, now + SAMPLE_JITTER_S
+            )
+
+    def _read_battery_states(
+        self, batteries: list[BatteryConfig], now: float
+    ) -> BatteryState:
         """Read measured battery power and SoC-limited capacities.
 
-        Measured power falls back to the commanded setpoint when the sensor
-        is unavailable.  SoC at/above max_soc zeroes the charge capacity;
+        SoC at/above max_soc zeroes the charge capacity;
         SoC at/below min_soc zeroes the discharge capacity.
         """
         state = BatteryState()
         for battery in batteries:
-            actual = self.read_power_w(battery.sensor_entity)
-            if actual is None:
-                actual = self._current_battery_setpoints.get(battery.name, 0.0)
-            state.actuals[battery.name] = actual
+            state.actuals[battery.name] = self._battery_actual_w(battery, now)
 
             (
                 state.charge_caps[battery.name],
@@ -161,7 +205,7 @@ class BatteryLayer(EngineState):
         if abs(filtered) >= self._deadband_w:
             return 0.0
         # Hold off while a battery command is still pending settlement.
-        if any(now < until for until in self._battery_pending_until.values()):
+        if any(self._battery_pending(name, now) for name in battery_state.actuals):
             return 0.0
         # Only recover into batteries that actually track their commands —
         # otherwise a dead battery causes an endless open/curtail limit cycle.
@@ -178,7 +222,7 @@ class BatteryLayer(EngineState):
             not a.is_switch
             and a.name in self._current_setpoints
             and self._current_setpoints[a.name] < a.setpoint_max
-            and now >= self._settling_until.get(a.name, 0.0)
+            and self._settled(self._settling_until.get(a.name, 0.0), now)
             for a in arrays
         )
         if not any_curtailed:
@@ -260,13 +304,15 @@ class BatteryLayer(EngineState):
                 )
                 continue
             self._current_battery_setpoints[battery.name] = target
-            self._battery_pending_until[battery.name] = now + BATTERY_PENDING_S
+            self._start_battery_pending(
+                battery, now, battery_state.actuals[battery.name]
+            )
 
         pending_w = sum(
             self._current_battery_setpoints.get(battery.name, 0.0)
             - battery_state.actuals[battery.name]
             for battery in batteries
-            if now < self._battery_pending_until.get(battery.name, 0.0)
+            if self._battery_pending(battery.name, now)
         )
         return filtered - pending_w
 
