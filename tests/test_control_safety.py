@@ -206,6 +206,46 @@ async def test_loop_settles_after_a_load_step(
     assert len(plant.writes) <= 20
 
 
+@pytest.mark.parametrize("fast_battery_sensor", [False, True])
+@pytest.mark.parametrize("meter_interval_s", [5, 10, 30, 60])
+async def test_curtailed_pv_is_recovered_into_the_battery(
+    hass, freezer, meter_interval_s, fast_battery_sensor
+):
+    """The battery takes all it can, also behind a meter that reports slowly."""
+    plant = Plant(hass, freezer, meter_interval_s=meter_interval_s)
+    coordinator = _coordinator(hass, arrays=[_array()], batteries=[_battery()])
+    advance = plant.advance
+
+    def advance_with_battery_sensor() -> None:
+        advance()
+        hass.states.async_set("sensor.battery", str(plant.battery_w))
+
+    if fast_battery_sensor:
+        plant.advance = advance_with_battery_sensor
+    await plant.run(coordinator, 2700)
+
+    assert plant.battery_w == pytest.approx(-3000.0, abs=50)
+    assert max(map(abs, plant.trace[-60:])) <= 50
+
+
+@pytest.mark.parametrize("meter_interval_s", [5, 30, 60])
+async def test_battery_that_does_not_respond_does_not_block_curtailment(
+    hass, freezer, meter_interval_s
+):
+    plant = Plant(hass, freezer, meter_interval_s=meter_interval_s)
+    coordinator = _coordinator(hass, arrays=[_array()], batteries=[_battery()])
+
+    async def ignore(call) -> None:
+        if "number.limit" in call.data["entity_id"]:
+            plant.limit = float(call.data["value"])
+            hass.states.async_set("number.limit", str(plant.limit))
+
+    hass.services.async_register("number", "set_value", ignore)
+    await plant.run(coordinator, 900)
+    # PV recovery keeps trying the battery with steps of 200 W.
+    assert max(map(abs, plant.trace[-24:])) <= 200
+
+
 async def test_curtailing_starts_at_the_actual_output(hass, freezer):
     """With 1 kW of sun a 5 kW limit has to come down to 500 W at once."""
     plant = Plant(hass, freezer, sun_w=1000.0)
@@ -335,6 +375,22 @@ async def test_safe_state_writes_once_and_logs_failures_once(hass, freezer, capl
     await plant.run(coordinator, 60)
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(errors) == 1
+
+
+async def test_safe_state_is_reached_within_one_step_of_the_entity(hass, freezer):
+    """90 W is not 0 W, also when the number entity has a step of 100 W."""
+    plant = Plant(hass, freezer)
+    coordinator = _coordinator(
+        hass,
+        arrays=[_array(output_type="watt", setpoint_max=5000.0, w_per_unit=1.0)],
+        batteries=[_battery()],
+        failsafe_mode=FAILSAFE_MODE_CURTAIL,
+    )
+    for entity_id in ("number.limit", "number.battery"):
+        hass.states.async_set(entity_id, "90", {"step": 100})
+    coordinator.set_enabled(False)
+    await plant.run(coordinator, CYCLE_S)
+    assert sorted(plant.writes) == [("number.battery", 0.0), ("number.limit", 0.0)]
 
 
 async def test_scheduled_battery_resumes_after_the_safe_state(hass, freezer):

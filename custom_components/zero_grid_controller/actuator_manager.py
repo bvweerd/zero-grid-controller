@@ -31,6 +31,7 @@ class ActuatorManager:
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
         self._written_at: dict[str, datetime] = {}
+        self._written_value: dict[str, float] = {}
         self._safe_state_failures: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -60,6 +61,7 @@ class ActuatorManager:
         if domain not in {"number", "input_number"}:
             raise ValueError(f"Unsupported numeric entity domain for {entity_id}")
         await self._call(domain, "set_value", entity_id, value=value)
+        self._written_value[entity_id] = value
 
     async def write_switch_entity(self, entity_id: str, turn_on: bool) -> None:
         """Write on/off command to a switch or input_boolean entity."""
@@ -78,7 +80,12 @@ class ActuatorManager:
     # ------------------------------------------------------------------
 
     def numeric_matches(self, entity_id: str, target: float) -> bool:
-        """Return True if the entity shows *target*, within its own step size."""
+        """Return True if the entity shows *target*.
+
+        A device may round what it was sent to its own step size. Any other
+        value within one step is a different setpoint: the controller writes
+        whole units, also to an entity with a step of 100 W.
+        """
         state = available_state(self._hass, entity_id)
         current = read_number(self._hass, entity_id)
         if state is None or current is None:
@@ -87,7 +94,8 @@ class ActuatorManager:
             step = float((getattr(state, "attributes", None) or {}).get("step", 0))
         except (TypeError, ValueError):
             step = 0.0
-        return abs(current - target) < max(0.5, step)
+        rounded = self._written_value.get(entity_id) == target
+        return abs(current - target) < (max(0.5, step) if rounded else 0.5)
 
     def switch_matches(self, entity_id: str, turn_on: bool) -> bool:
         """Return True if the entity already has the requested on/off state."""

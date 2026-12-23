@@ -12,6 +12,7 @@ from .const import (
     BATTERY_PENDING_S,
     CONTROL_DT_MAX,
     CONTROL_DT_MIN,
+    SAMPLE_JITTER_S,
     STATUS_ACTIVE,
     STATUS_DEADBAND,
     STATUS_DISABLED,
@@ -84,8 +85,7 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
         """
         now = time.monotonic()
         sample_time = now - grid_age_s
-        # Reports of the same reading differ by clock jitter only.
-        if sample_time > self._sample_time + 0.5:
+        if sample_time > self._sample_time + SAMPLE_JITTER_S:
             if self._sample_time > 0:
                 self._sample_interval_s = sample_time - self._sample_time
             self._sample_time = sample_time
@@ -164,7 +164,7 @@ class ControlEngine(ArrayLayer, LoadLayer, BatteryLayer):
         reactive_batteries, scheduled_batteries, schedule_values = (
             self._split_by_schedule(batteries)
         )
-        battery_state = self._read_battery_states(reactive_batteries)
+        battery_state = self._read_battery_states(reactive_batteries, now)
         recovery_w = self._pv_recovery_w(arrays, battery_state, filtered, now)
 
         # 5a. Deadband check (recovery deliberately bypasses the deadband —

@@ -128,6 +128,8 @@ SERVICE_CALL_TIMEOUT_S = 10.0
 # After a setpoint change the controller waits for a grid reading taken after the
 # settling time, but no longer than this on top of it (slow-polling meters).
 GRID_SAMPLE_WAIT_MAX_S = 90.0
+# Report times of one and the same reading differ by no more than this.
+SAMPLE_JITTER_S = 0.5
 # Output of an array is only used to find its real operating point when the
 # power sensor reported this recently.
 ARRAY_POWER_MAX_AGE_S = 60.0
